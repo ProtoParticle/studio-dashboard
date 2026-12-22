@@ -57,13 +57,17 @@ A matching checksum verifies that the download matches the published bytes, not 
 
 ## First launch and project discovery
 
-- **Projects:** existing local project folders are discovered from Codex's local project registry and `~/Projects`.
+- **Projects:** choose whichever discovery sources work with your existing folder structure. Codex local projects are discovered automatically when enabled; `~/Projects` is a default collection only if that folder exists. There is no requirement to use or create it.
 - Use **Project folders → Add project folder…** for an individual project directory stored anywhere else.
 - Use **Project folders → Add project collection…** for a folder containing multiple projects, such as `~/Development` or a dedicated folder on an external drive. Each immediate subfolder is discovered, including new folders created later. You can select multiple collections. Nested source folders are not discovered recursively.
 - Use **Remove project collection** or **Remove project folder** to stop discovering a source; this never deletes any files. If a project is also registered through another source, it remains visible. A disconnected collection is remembered and will reappear automatically when available.
 - Disable **Discover Codex projects** at any time to keep just regular folder discovery. Missing folders are skipped. The directory list is checked about every eight seconds while the window is open.
-- If the registry is missing or an update changes its private schema, your manually selected folders and ordinary `~/Projects` discovery still work. This is not a cloud-project viewer or a tracker of live agent sessions.
-- Add ordinary project files, not special agent reports. Read [Project layout](README.md#how-discovery-works) for recognised document and artifact locations. The app can work with any local project: even an empty folder appears until recognised files are available.
+- If the registry is missing or an update changes its private schema, ordinary folder and collection discovery still works. This is not a cloud-project viewer or a tracker of live agent sessions.
+
+### Automatic data refresh
+
+There is no manual refresh button and no agent integration. While Dashboard is open, filesystem events trigger a coalesced background refresh (about 350 ms); project membership is checked every 8 seconds; a periodic safety scan normally runs every 60 seconds (12 seconds if the default watcher cannot start). The footer shows when data last refreshed. See [how data stays up to date](README.md#how-data-stays-up-to-date) for details. These are local file refreshes, not automatic app downloads.
+- Add ordinary project files, not special agent reports. Read [project layout](README.md#what-files-are-displayed) for recognised document and artifact locations. The app can work with any local project: even an empty folder appears until recognised files are available.
 
 ## Upgrading
 

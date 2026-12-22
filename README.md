@@ -8,8 +8,8 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 
 ## Features
 
-- Automatic discovery of local Codex project folders and visible directories under `~/Projects`.
-- Optional individual project folders and **project collections** (discover every immediate subfolder), with an option to disable Codex discovery.
+- Automatic discovery of local Codex project folders, manually added folders, and **project collections** anywhere on your Mac or mounted external drives.
+- A live, automatically refreshed view of local files, with no agent reporting, model calls or manual refresh needed.
 - Read-only project summaries, Git status, Markdown previews, and live file changes.
 - Search with optional history, in-document Find, match count and navigation.
 - Native image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
@@ -41,15 +41,42 @@ The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-das
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
-## How discovery works
+## Where your projects can live
 
-On the Projects tab, use **Project folders** to toggle automatic Codex discovery or select additional individual project directories or project collections. A collection is any user-selected folder containing project subfolders: choose **Add project collection…** to discover each immediate subfolder automatically. Multiple collections and mounted external drives are supported; nested source folders are not recursively imported. Existing folders under `~/Projects` are always included. Missing paths and duplicate directory identities are skipped; disconnected collections are remembered and rediscovered when available. Removing a custom folder or collection removes only that discovery preference, not the files.
+**There is no required project directory.** Open **Projects → Project folders** and choose the discovery sources that suit your setup:
 
-Codex discovery uses a read-only query of the local desktop registry's project names and root paths. This is an internal registry schema, not a guaranteed public interface; if the schema changes, ordinary folder discovery and manually added folders remain available. Cloud-only projects with no local folder are not displayed.
+| Source | What appears |
+| --- | --- |
+| Discover Codex projects | Local folders registered in the Codex desktop app. Toggle this on or off. |
+| Add project folder… | One individual project directory, anywhere accessible on the Mac. |
+| Add project collection… | Every immediate subfolder of a selected directory, including folders created later. Add multiple collections, including folders on mounted external drives. |
+| Default collection | If `~/Projects` already exists, its immediate subfolders are included automatically. You do not have to create or use it. |
 
-Recognised documents: STATUS.md, GOALS.md, BRIEF.md, HISTORY.md, README.md, GAME.md, ART_DIRECTION.md, ARCHITECTURE.md, ROADMAP.md and DECISIONS.md. Builds are discovered in top-level project files and standard build/deliverable/release folders; preview media includes images, clips and other supported types. The dashboard deliberately does not recurse through arbitrary source files, Unity asset trees or rollback folders.
+Paths are merged by canonical directory identity, so a project found through several sources appears once. A collection is not a recursive scan of an entire drive: nested source subfolders are not automatically treated as projects. Missing or disconnected folders are skipped and saved selections are rediscovered when available. Removing an explicitly added folder or collection changes only that discovery preference; it never removes files. Projects available through other sources remain visible.
 
-File events trigger coalesced background refresh. A lightweight membership check handles newly registered folders; no polling for model or agent status. Local timestamps are not proof that a task is currently running.
+Codex discovery reads only project names and root paths from the local desktop registry. Its internal schema is not a guaranteed public interface; if it changes or is unavailable, ordinary and manually added collections still work. Cloud-only projects without a local folder are not displayed.
+
+### What files are displayed?
+
+- **Documents:** STATUS.md, GOALS.md, BRIEF.md, HISTORY.md, README.md, GAME.md, ART_DIRECTION.md, ARCHITECTURE.md, ROADMAP.md and DECISIONS.md.
+- **Builds and deliverables:** recognised app bundles and packages at the project root or in standard Builds, Deliverables, Dist and Releases folders.
+- **Media:** recognised images, clips, PDFs and other supported preview types at the project root or in standard Previews, Screenshots, Clips, Captures and Deliverables folders.
+
+The dashboard deliberately avoids recursively indexing arbitrary source files, engine asset/cache trees, hidden folders, symlinks and rollback directories. There is no special agent report format to maintain.
+
+## How data stays up to date
+
+Studio Dashboard reads your existing files, **not agent reports**. It updates automatically while its window is open:
+
+1. **On launch** — discovers project directories, reads recognised file metadata and summaries, checks local Git status, and builds its in-memory search index off the interface thread.
+2. **Live file updates** — uses macOS filesystem events (FSEvents) to watch the default collection, your selected collections and individual project folders. Relevant changes are coalesced for about 350 ms before refreshing in the background, avoiding a burst of repeated scans.
+3. **New or disconnected projects** — a lightweight membership check runs approximately every 8 seconds. It checks the registered and selected directories, and only triggers a project refresh when membership changes.
+4. **Safety refresh** — a full background scan normally runs every 60 seconds, or every 12 seconds if the default filesystem watcher cannot start. This catches events the watcher may have missed. Git information is refreshed periodically as part of these checks.
+5. **Search and previews** — the search index updates in memory when the underlying project data changes. Larger media previews and thumbnails load on demand using bounded memory caches, without blocking project navigation.
+
+The latest refresh time is displayed at the bottom of the window. No agent needs to send messages or generate files specifically for Dashboard; no AI calls or token allowance are involved. The app is not a live agent-session tracker. Recent Activity shows saved file changes, and a build's tested marker is explicitly set by you.
+
+The app itself has no automatic software updater; new versions are available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). See [upgrading](INSTALL.md#upgrading).
 
 ## Privacy
 
