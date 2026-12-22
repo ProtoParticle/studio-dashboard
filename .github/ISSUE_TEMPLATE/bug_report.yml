@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a reproducible issue with Studio Dashboard
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "Please use a fictional or temporary project. Do not attach real project data, private paths, Codex databases, chat logs, credentials or personal information."
+  - type: input
+    id: version
+    attributes:
+      label: Studio Dashboard version
+      placeholder: "0.19.1"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and processor
+      placeholder: "macOS 27; Apple Silicon"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      options:
+        - Built from source
+        - Prebuilt preview ZIP
+        - Other
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Describe what happens and what you expected, with example data only.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitised errors or screenshots
+      description: Optional. Remove all personal paths and private content before attaching.

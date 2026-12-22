@@ -1,0 +1,1143 @@
+import SwiftUI
+import AppKit
+import ImageIO
+import AVKit
+import Quartz
+import UniformTypeIdentifiers
+typealias PassiveState<Value> = SwiftUI.State<Value>
+
+private enum DashboardType {
+    static let small = Font.system(size:12)
+    static let caption = Font.system(size:13)
+    static let body = Font.system(size:15)
+    static let subheading = Font.system(size:15,weight:.semibold)
+    static let heading = Font.system(size:17,weight:.semibold)
+    static let section = Font.system(size:22,weight:.bold)
+    static let title = Font.system(size:32,weight:.bold)
+}
+struct PassivePalette {
+    let dark: Bool
+    func color(_ hex: UInt32) -> Color { Color(red:Double((hex>>16)&255)/255,green:Double((hex>>8)&255)/255,blue:Double(hex&255)/255) }
+    var paper: Color {color(dark ? 0x211e19:0xf6edda)}
+    var card: Color {color(dark ? 0x322d26:0xfffbf2)}
+    var text: Color {color(dark ? 0xf9edd6:0x423222)}
+    var muted: Color {color(dark ? 0xd1c2ac:0x675a49)}
+    var green: Color {color(dark ? 0x9bd3ab:0x265b42)}
+    var line: Color {text.opacity(0.14)}
+}
+extension View {
+    func passiveCard(_ p:PassivePalette) -> some View {
+        self.padding(14).background(p.card,in:RoundedRectangle(cornerRadius:14))
+            .overlay(RoundedRectangle(cornerRadius:14).strokeBorder(p.line))
+    }
+}
+@MainActor final class PassiveStore: ObservableObject {
+    let root: URL
+    @Published var projects=[LocalProject]()
+    @Published private(set) var recent=[RecentFile]()
+    @Published private(set) var preferences=DashboardPreferences.load()
+    var theme:DashboardTheme {preferences.theme ?? .auto}
+    @Published private(set) var systemDark=UserDefaults.standard.string(forKey:"AppleInterfaceStyle") == "Dark"
+    var resolvedScheme:ColorScheme {theme.resolvedDark(systemDark:systemDark) ? .dark:.light}
+    private var appearanceObservation:NSKeyValueObservation?
+    private var appearanceNotification:NSObjectProtocol?
+    private func syncSystemAppearance() {
+        guard theme == .auto else{return}
+        let dark=NSApplication.shared.effectiveAppearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+        if systemDark != dark {systemDark=dark}
+    }
+    private func applyAppearance() {
+        // App-local override only. Clearing the AppKit override genuinely follows macOS.
+        // Explicitly inject the resolved scheme into SwiftUI rather than relying on a
+        // previously applied preferredColorScheme(nil) to reset an inherited value.
+        let app=NSApplication.shared
+        switch theme {
+        case .auto:app.appearance=nil;syncSystemAppearance()
+        case .dark:app.appearance=NSAppearance(named:.darkAqua)
+        case .light:app.appearance=NSAppearance(named:.aqua)
+        }
+    }
+    func setTheme(_ theme:DashboardTheme) {
+        preferences.theme=theme;preferences.save();applyAppearance()
+    }
+    private func startAppearanceObservation() {
+        guard appearanceObservation==nil else{return}
+        applyAppearance()
+        appearanceObservation=NSApplication.shared.observe(\.effectiveAppearance,options:[.new]){[weak self] _,_ in
+            Task{@MainActor in self?.syncSystemAppearance()}
+        }
+        appearanceNotification=DistributedNotificationCenter.default().addObserver(forName:Notification.Name("AppleInterfaceThemeChangedNotification"),object:nil,queue:.main){[weak self] _ in
+            Task{@MainActor in self?.syncSystemAppearance()}
+        }
+    }
+    private func stopAppearanceObservation() {
+        appearanceObservation?.invalidate();appearanceObservation=nil
+        if let appearanceNotification {DistributedNotificationCenter.default().removeObserver(appearanceNotification)}
+        appearanceNotification=nil
+    }
+    func isFavourite(_ id:String)->Bool {preferences.favouriteIDs.contains(id)}
+    func toggleFavourite(_ id:String){preferences.toggle(id);preferences.save()}
+    func markTested(_ file:LocalFile){preferences.mark(file);preferences.save()}
+    func clearTested(_ file:LocalFile){preferences.reviews.removeValue(forKey:file.id);preferences.save()}
+    func reviewState(_ file:LocalFile)->BuildReviewState {preferences.state(file)}
+    func viewProject(_ project:LocalProject) {preferences.view(project);preferences.save()}
+    func unread(_ project:LocalProject)->Int? {preferences.changes(in:project)}
+    var reviewQueue:[RecentFile] {preferences.reviewQueue(recent)}
+
+    @Published var lastRefresh: Date?
+    @Published var refreshing=false
+    private var timer: Timer?
+    private var watcher:ProjectChangeWatcher?
+    private var externalWatchers=[String:ProjectChangeWatcher]()
+    private var discoveryTimer:Timer?
+    private var discoveryInFlight=false
+    private var currentLocations=[ProjectLocation]()
+    private var lastRegistry=[ProjectLocation]()
+    @Published private(set) var codexDiscoveryStatus="Checking local registry…"
+    private var queuedEvent:Task<Void,Never>?
+    private var refreshPending=false
+    private var lastGitRefresh=Date.distantPast
+    private func changedOnDisk() {
+        guard queuedEvent==nil else{return}
+        queuedEvent=Task { [weak self] in
+            try? await Task.sleep(for:.milliseconds(350))
+            guard !Task.isCancelled,let self else{return}
+            self.queuedEvent=nil
+            self.refresh(git:Date().timeIntervalSince(self.lastGitRefresh)>=10)
+        }
+    }
+    @Published var searchIndex=SearchSnapshot()
+    @Published var indexVersion=0
+    @Published var indexing=false
+    @Published var includeHistory=false
+    private let indexService=SearchIndexService()
+    private var indexGeneration=0
+    func rebuildIndex() {
+        indexGeneration+=1
+        let generation=indexGeneration, projects=projects, history=includeHistory
+        indexing=true
+        Task {
+            let updated=await indexService.refresh(projects,includeHistory:history)
+            guard indexGeneration==generation else{return}
+            if updated != searchIndex {searchIndex=updated;indexVersion+=1}
+            indexing=false
+        }
+    }
+    func setHistory(_ on:Bool){guard includeHistory != on else{return};includeHistory=on;rebuildIndex()}
+    init(root:URL=ProjectScanner.defaultRoot) { self.root=root }
+    var autoDiscoverCodex:Bool {preferences.discoverCodex ?? true}
+    var customFolders:[String] {preferences.customProjectPaths ?? []}
+    func setAutoDiscoverCodex(_ on:Bool) {
+        preferences.discoverCodex=on;preferences.save();refresh(git:true)
+    }
+    func addProjectFolder() {
+        let panel=NSOpenPanel()
+        panel.title="Add project folder";panel.prompt="Add Folder"
+        panel.canChooseDirectories=true;panel.canChooseFiles=false
+        panel.allowsMultipleSelection=true;panel.canCreateDirectories=false
+        panel.begin{[weak self] result in
+            guard result == .OK,let self else{return}
+            var paths=self.customFolders
+            for url in panel.urls {
+                guard let root=ProjectDiscovery.valid(url),!paths.contains(root.path) else{continue}
+                paths.append(root.path)
+            }
+            self.preferences.customProjectPaths=paths;self.preferences.save();self.refresh(git:true)
+        }
+    }
+    func removeProjectFolder(_ path:String) {
+        preferences.customProjectPaths=customFolders.filter{$0 != path};preferences.save();refresh(git:true)
+    }
+    private func synchronizeWatchers(_ locations:[ProjectLocation]) {
+        guard timer != nil else{return}
+        let base=root.standardizedFileURL.resolvingSymlinksInPath().path
+        let external=locations.filter{$0.root.deletingLastPathComponent().path != base}
+        let wanted=Set(external.map{$0.root.path})
+        for id in Array(externalWatchers.keys) where !wanted.contains(id) {externalWatchers.removeValue(forKey:id)?.stop()}
+        for item in external where externalWatchers[item.root.path]==nil {
+            let watcher=ProjectChangeWatcher(root:item.root,exactProject:true){[weak self] in Task{@MainActor in self?.changedOnDisk()}}
+            if watcher.start(){externalWatchers[item.root.path]=watcher}
+        }
+    }
+    private func discovery() async -> [ProjectLocation] {
+        let base=root,auto=autoDiscoverCodex,custom=customFolders,old=lastRegistry
+        let result=await Task.detached(priority:.utility) {
+            let registry:[ProjectLocation],status:String
+            if !auto {registry=[];status="Codex discovery off"}
+            else if let database=CodexProjectRegistry.stateFile(in:CodexProjectRegistry.defaultDirectory) {
+                // A locked or migrating database must not briefly remove projects.
+                if let available=CodexProjectRegistry.read(database) {registry=available;status="Codex registry connected"}
+                else {registry=old;status="Codex registry unavailable · using cached paths"}
+            } else {registry=[];status="No local Codex registry found"}
+            return (ProjectDiscovery.locations(container:base,registry:registry,custom:custom),registry,status)
+        }.value
+        if auto==autoDiscoverCodex && custom==customFolders {
+            lastRegistry=result.1
+            if codexDiscoveryStatus != result.2 {codexDiscoveryStatus=result.2}
+        }
+        return result.0
+    }
+    private func pollDiscovery() {
+        guard !refreshing,!discoveryInFlight else{return}
+        discoveryInFlight=true
+        Task {
+            let found=await discovery()
+            discoveryInFlight=false
+            guard timer != nil else{return}
+            if found != currentLocations {refresh(git:true)}
+        }
+    }
+    func refresh(git:Bool=false) {
+        syncSystemAppearance()
+        guard !refreshing else {refreshPending=true;return}
+        refreshing=true
+        if git {lastGitRefresh=Date()}
+        let previous=projects
+        Task {
+            let locations=await discovery()
+            let result=await Task.detached(priority:.utility){ProjectScanner.scanLocations(locations,previous:previous,checkGit:git)}.value
+            currentLocations=locations;synchronizeWatchers(locations)
+            if !result.isEmpty && preferences.visits==nil {preferences.initializeVisits(result);preferences.save()}
+            if projects != result { projects=result;recent=RecentFile.entries(result);rebuildIndex() }
+            lastRefresh=Date(); refreshing=false
+            if refreshPending {refreshPending=false;changedOnDisk()}
+        }
+    }
+    func start() {
+        guard timer==nil else {return}
+        startAppearanceObservation()
+        let watcher=ProjectChangeWatcher(root:root){[weak self] in Task{@MainActor in self?.changedOnDisk()}}
+        let watching=watcher.start()
+        self.watcher=watcher
+        timer=Timer.scheduledTimer(withTimeInterval:watching ? 60:12,repeats:true){[weak self] _ in
+            Task{@MainActor in self?.refresh(git:true)}
+        }
+        // Cheap registry/directory membership check only; full scans happen on change.
+        discoveryTimer=Timer.scheduledTimer(withTimeInterval:8,repeats:true){[weak self] _ in
+            Task{@MainActor in self?.pollDiscovery()}
+        }
+        refresh(git:true)
+    }
+    func stop() {
+        stopAppearanceObservation();timer?.invalidate();timer=nil;discoveryTimer?.invalidate();discoveryTimer=nil
+        watcher?.stop();watcher=nil;externalWatchers.values.forEach{$0.stop()};externalWatchers.removeAll()
+        queuedEvent?.cancel();queuedEvent=nil;refreshPending=false
+    }
+
+}
+
+struct ProjectDocument: View {
+    let file:LocalFile
+    let project:LocalProject
+    let palette:PassivePalette
+    @PassiveState private var lines:[String]? = nil
+    @PassiveState private var matches=[DocumentFind.Match]()
+    @PassiveState private var currentMatch=0
+    @PassiveState private var loading=true
+    let done:()->Void
+    var openProject:(()->Void)? = nil
+    @PassiveState private var findQuery:String
+    @PassiveState private var appliedFindQuery=""
+    @PassiveState private var finding=false
+    @PassiveState private var documentRevision=0
+    @PassiveState private var findRevision=0
+    @FocusState private var findFocused:Bool
+    private struct FindInput:Equatable {let query:String;let revision:Int}
+    private var findInput:FindInput {FindInput(query:findQuery,revision:documentRevision)}
+    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String=""){
+        self.file=file;self.project=project;self.palette=palette;self.done=done;self.openProject=openProject
+        _findQuery=PassiveState(wrappedValue:query)
+    }
+    private var isFinding:Bool {!LocalSearch.words(appliedFindQuery).isEmpty}
+    private func highlighted(_ line:String,at index:Int)->AttributedString {
+        var value=DocumentFind.rendered(line)
+        guard isFinding else{return value}
+        let plain=String(value.characters)
+        let ranges=DocumentFind.ranges(plain,query:appliedFindQuery)
+        let active=matches.indices.contains(currentMatch) ? matches[currentMatch]:nil
+        for (occurrence,range) in ranges.enumerated() {
+            guard let converted=Range<AttributedString.Index>(range,in:value) else{continue}
+            let selected=active?.line==index && active?.occurrence==occurrence
+            value[converted].backgroundColor=palette.color(palette.dark ? (selected ? 0xffd04e:0xf2b94c) : (selected ? 0xeeb45c:0xd4c08a))
+            value[converted].foregroundColor=palette.color(0x2f2113)
+        }
+        return value
+    }
+    private func stepMatch(_ delta:Int){
+        guard !finding,!matches.isEmpty else{return}
+        currentMatch=(currentMatch+delta+matches.count)%matches.count
+    }
+    private var findBar:some View {
+        HStack(spacing:8){
+            Button{findFocused=true}label:{Image(systemName:"magnifyingglass").foregroundStyle(palette.muted)}
+                .buttonStyle(.borderless).keyboardShortcut("f",modifiers:.command).help("Find in document (⌘F)").accessibilityLabel("Focus document find")
+            TextField("Find in document",text:$findQuery).textFieldStyle(.roundedBorder)
+                .font(DashboardType.body).focused($findFocused).onSubmit{stepMatch(1)}
+                .accessibilityLabel("Find in document")
+            if !findQuery.isEmpty {
+                Button{findQuery="";findFocused=true}label:{Image(systemName:"xmark.circle.fill")}
+                    .buttonStyle(.borderless).help("Clear find").accessibilityLabel("Clear document find")
+                Text(finding || appliedFindQuery != findQuery ? "Finding…" : matches.isEmpty ? "No matches" : "\(currentMatch+1) of \(matches.count)").font(DashboardType.caption).foregroundStyle(palette.muted).monospacedDigit().lineLimit(1)
+            }
+            Button{stepMatch(-1)}label:{Image(systemName:"chevron.up")}.help("Previous match").accessibilityLabel("Previous match").disabled(finding || matches.count<2)
+            Button{stepMatch(1)}label:{Image(systemName:"chevron.down")}.help("Next match").accessibilityLabel("Next match").disabled(finding || matches.count<2)
+        }.padding(8).background(palette.card,in:RoundedRectangle(cornerRadius:8))
+    }
+    private var documentHeading:some View {
+        VStack(alignment:.leading,spacing:3){
+            Text(file.prettyName).font(DashboardType.section).lineLimit(2)
+            Text(project.name+" · "+file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
+        }
+    }
+    private var documentActions:some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(spacing:8){documentActionButtons}
+            VStack(alignment:.trailing,spacing:6){documentActionButtons}
+        }
+    }
+    @ViewBuilder private var documentActionButtons:some View {
+        if let openProject {Button("Open project",action:openProject)}
+        Button("Reveal in Finder"){NSWorkspace.shared.activateFileViewerSelecting([file.url])}
+        Button("Done",action:done).keyboardShortcut(.cancelAction)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            ViewThatFits(in:.horizontal) {
+                HStack {
+                    documentHeading
+                    Spacer(minLength:8)
+                    documentActions
+                }
+                VStack(alignment:.leading,spacing:6){
+                    documentHeading
+                    HStack {Spacer();documentActions}
+                }
+            }
+            Divider()
+
+            if loading {ProgressView("Reading local file…").frame(maxWidth:.infinity,maxHeight:.infinity)}
+            else if let lines {
+                findBar
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:4) {
+                            ForEach(Array(lines.enumerated()),id:\.offset){ index,line in
+                                Group {
+                                    if line.hasPrefix("#") {
+                                        Text(highlighted(line,at:index)).font(line.hasPrefix("###") ? DashboardType.heading:Font.system(size:20,weight:.bold)).padding(.top,8)
+                                    } else if line.isEmpty { Spacer().frame(height:4) }
+                                    else {
+                                        Text(highlighted(line,at:index)).font(DashboardType.body).frame(maxWidth:.infinity,alignment:.leading)
+                                    }
+                                }.id(index)
+                            }
+                        }.textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(5)
+                    }
+                    .task(id:findRevision) {
+                        guard let first=matches.first else{return}
+                        await Task.yield()
+                        proxy.scrollTo(first.line,anchor:.center)
+                    }
+                    .onChange(of:currentMatch){_,index in
+                        if matches.indices.contains(index) {proxy.scrollTo(matches[index].line,anchor:.center)}
+                    }
+                }
+            } else {ContentUnavailableView("Document unavailable",systemImage:"doc",description:Text("The file is missing, unreadable, or exceeds 2 MB."))}
+        }.font(DashboardType.body).foregroundStyle(palette.text).padding(20).frame(maxWidth:.infinity,maxHeight:.infinity)
+        .background(palette.paper)
+        .task(id:file) {
+            loading=true
+            let file=file,root=project.root
+            let result=await Task.detached(priority:.utility){
+                ProjectScanner.read(file,under:root)?.components(separatedBy:.newlines)
+            }.value
+            guard !Task.isCancelled else{return}
+            lines=result;documentRevision+=1;loading=false
+        }
+        .task(id:findInput) {
+            let request=findInput
+            guard let lines else{return}
+            appliedFindQuery="";matches=[];currentMatch=0
+            if LocalSearch.words(request.query).isEmpty {appliedFindQuery=request.query;finding=false;return}
+            finding=true
+            // Debounce typing, reuse the already-read local document and cancel superseded scans.
+            do {try await Task.sleep(for:.milliseconds(100))}catch{return}
+            let work=Task.detached(priority:.userInitiated){DocumentFind.matches(lines,query:request.query)}
+            let result=await withTaskCancellationHandler{await work.value}onCancel:{work.cancel()}
+            guard !Task.isCancelled,findInput==request else{return}
+            matches=result;currentMatch=0;appliedFindQuery=request.query;finding=false;findRevision+=1
+        }
+        .environment(\.openURL,OpenURLAction{ url in
+            // Local links are explicit user clicks; only reveal files inside the project.
+            if let scheme=url.scheme, scheme == "https" || scheme == "http" { return .systemAction }
+            let destination=url.isFileURL ? url : project.root.appendingPathComponent(url.path.removingPercentEncoding ?? url.path)
+            if ProjectScanner.safe(destination.standardizedFileURL,under:project.root),FileManager.default.fileExists(atPath:destination.path){
+                NSWorkspace.shared.activateFileViewerSelecting([destination]);return .handled
+            }
+            return .discarded
+        })
+    }
+}
+/// Bounded in-memory cache; decode files on utility actors, never on the UI thread.
+/// The large preview queue is separate so opening a photo never waits behind the grid.
+actor ThumbnailLoader {
+    static let grid=ThumbnailLoader(budget:48*1024*1024)
+    static let gallery=ThumbnailLoader(budget:64*1024*1024)
+    private let cache=NSCache<NSString,CGImage>()
+    init(budget:Int){cache.totalCostLimit=budget;cache.countLimit=120}
+    func image(_ file:LocalFile,root:URL,size:Int)->CGImage? {
+        guard !Task.isCancelled, ProjectScanner.imageExts.contains(file.url.pathExtension.lowercased()),ProjectScanner.safe(file.url,under:root) else{return nil}
+        let key="\(file.id)|\(file.modified.timeIntervalSinceReferenceDate)|\(file.bytes)|\(size)" as NSString
+        if let cached=cache.object(forKey:key){return cached}
+        guard let source=CGImageSourceCreateWithURL(file.url as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
+              let cg=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:size,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceShouldCacheImmediately:true] as CFDictionary) else{return nil}
+        if !Task.isCancelled {cache.setObject(cg,forKey:key,cost:cg.bytesPerRow*cg.height);return cg}
+        return nil
+    }
+}
+
+struct PassiveThumbnail: View {
+    let file:LocalFile
+    let root:URL
+    let size:Int
+    @PassiveState private var image:NSImage?
+    var body:some View {
+        Group {
+            if let image { Image(nsImage:image).resizable().scaledToFit() }
+            else { Image(systemName:ProjectScanner.videoExts.contains(file.url.pathExtension.lowercased()) ? "play.rectangle.fill" : ProjectScanner.audioExts.contains(file.url.pathExtension.lowercased()) ? "waveform" : ProjectScanner.quickLookExts.contains(file.url.pathExtension.lowercased()) ? "doc.richtext":"photo").font(.title).foregroundStyle(.secondary) }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        .task(id:file) {
+            image=nil
+            let loader=size>500 ? ThumbnailLoader.gallery : ThumbnailLoader.grid
+            guard let cg=await loader.image(file,root:root,size:size),!Task.isCancelled else{return}
+            image=NSImage(cgImage:cg,size:.zero)
+        }
+    }
+}
+struct NativePlayer: NSViewRepresentable {
+    let player:AVPlayer
+    func makeNSView(context:Context) -> AVPlayerView {
+        let view=AVPlayerView()
+        view.controlsStyle = .inline
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
+    }
+    func updateNSView(_ view:AVPlayerView,context:Context){if view.player !== player {view.player=player}}
+    static func dismantleNSView(_ view:AVPlayerView,coordinator:()) {view.player?.pause();view.player=nil}
+}
+struct NativeQuickLook: NSViewRepresentable {
+    let url:URL
+    func makeNSView(context:Context) -> QLPreviewView {
+        let view=QLPreviewView(frame:.zero,style:.normal)!
+        view.autostarts=false
+        view.previewItem=url as NSURL
+        return view
+    }
+    func updateNSView(_ view:QLPreviewView,context:Context) {
+        if (view.previewItem as? NSURL) != (url as NSURL) {view.previewItem=url as NSURL}
+    }
+    static func dismantleNSView(_ view:QLPreviewView,coordinator:()) {view.close()}
+}
+struct MediaPreview: View {
+    let file:LocalFile
+    let root:URL
+    let close:()->Void
+    @PassiveState private var player:AVPlayer?
+    @PassiveState private var unavailable=false
+    @PassiveState private var checking=true
+    @PassiveState private var observation:NSKeyValueObservation?
+    var ext:String {file.url.pathExtension.lowercased()}
+    var body:some View {
+        Group {
+            if !ProjectScanner.safe(file.url,under:root) || !FileManager.default.fileExists(atPath:file.url.path) {
+                ContentUnavailableView("File unavailable",systemImage:"doc.questionmark",description:Text("This file is no longer in the project."))
+            } else if ProjectScanner.imageExts.contains(ext) {
+                Button(action:close){PassiveThumbnail(file:file,root:root,size:2400).frame(maxWidth:.infinity,maxHeight:.infinity)}.buttonStyle(.plain).accessibilityLabel("Close image")
+            } else if ProjectScanner.playerEligible(file) && !unavailable {
+                if let player {NativePlayer(player:player)}
+                else if checking {ProgressView("Loading local media…")}
+            } else {
+                VStack(spacing:6) {
+                    NativeQuickLook(url:file.url)
+                    Text("Quick Look preview · use Open for the default app if this format is unsupported.").font(DashboardType.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        .task(id:file.id) {
+            guard ProjectScanner.playerEligible(file), ProjectScanner.safe(file.url,under:root) else{return}
+            let asset=AVURLAsset(url:file.url)
+            do {
+                let playable=try await asset.load(.isPlayable)
+                guard !Task.isCancelled else{return}
+                if playable {
+                    let item=AVPlayerItem(asset:asset)
+                    let candidate=AVPlayer(playerItem:item)
+                    candidate.pause()
+                    player=candidate
+                    observation=item.observe(\.status,options:[.new,.initial]) {item,_ in
+                        if item.status == .failed {
+                            Task{@MainActor in
+                                candidate.pause()
+                                unavailable=true
+                            }
+                        }
+                    }
+                } else {unavailable=true}
+            } catch {if !Task.isCancelled {unavailable=true}}
+            checking=false
+        }
+        .onDisappear{observation?.invalidate();observation=nil;player?.pause();player?.replaceCurrentItem(with:nil);player=nil}
+    }
+}
+
+/// Handle the gallery's keys only in its own window, before SwiftUI focus traversal.
+struct GalleryKeys: NSViewRepresentable {
+    let onStep:(Int)->Void
+    let onClose:()->Void
+    func makeNSView(context:Context) -> KeyView {
+        let view=KeyView()
+        view.onStep=onStep
+        view.onClose=onClose
+        return view
+    }
+    func updateNSView(_ nsView:KeyView,context:Context) {
+        nsView.onStep=onStep
+        nsView.onClose=onClose
+    }
+    static func dismantleNSView(_ nsView:KeyView,coordinator:()) {nsView.stop()}
+    final class KeyView:NSView {
+        var onStep:(Int)->Void={_ in}
+        var onClose:()->Void={}
+        private var monitor:Any?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else{return}
+            monitor=NSEvent.addLocalMonitorForEvents(matching:.keyDown){[weak self] event in
+                guard let self,let window=self.window,event.window === window,
+                      event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty else{return event}
+                switch event.keyCode {
+                case 123: if !event.isARepeat {self.onStep(-1)};return nil
+                case 124: if !event.isARepeat {self.onStep(1)};return nil
+                case 53: if !event.isARepeat {self.onClose()};return nil
+                default: return event
+                }
+            }
+        }
+        func stop(){if let monitor {NSEvent.removeMonitor(monitor);self.monitor=nil}}
+        deinit {if let monitor {NSEvent.removeMonitor(monitor)}}
+    }
+}
+
+struct PassiveHome: View {
+    @ObservedObject var store:PassiveStore
+    @Environment(\.colorScheme) private var scheme
+    let autoRefresh:Bool
+    @PassiveState private var selected:String?
+    init(store:PassiveStore, initialProject:String?=nil, autoRefresh:Bool=true) { self.store=store; self.autoRefresh=autoRefresh; self._selected=PassiveState(wrappedValue:initialProject) }
+    private enum HomeTab:String,CaseIterable {case projects="Projects",recent="Recent activity",favourites="Favourites",review="Review"}
+    @PassiveState private var tab:HomeTab = .projects
+    @PassiveState private var recentFilter="All"
+    @PassiveState private var changesAtEntry:Int? = nil
+    @PassiveState private var previewProjectID:String?
+    @PassiveState private var previewQuery=""
+    @PassiveState private var buildDetail:LocalFile?
+    @PassiveState private var document:LocalFile?
+    @PassiveState private var gallery:MediaSession?
+    @PassiveState private var search=""
+    @FocusState private var searchFocused:Bool
+    @PassiveState private var hits=[SearchHit]()
+    @PassiveState private var lastQuery=""
+    private struct SearchInput:Equatable {let query:String;let history:Bool;let revision:Int}
+    private var input:SearchInput {SearchInput(query:search,history:store.includeHistory,revision:store.indexVersion)}
+    private var searching:Bool {!search.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}
+    var palette:PassivePalette {PassivePalette(dark:scheme == .dark)}
+    var project:LocalProject? {store.projects.first{$0.id==selected}}
+    private var previewProject:LocalProject? {
+        store.projects.first{$0.id==(previewProjectID ?? selected)}
+    }
+    private func closePreview() {document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery=""}
+    private func goToProject(_ project:LocalProject){
+        closePreview()
+        changesAtEntry=store.unread(project)
+        store.viewProject(project)
+        selected=project.id
+    }
+    private var openPreviewProject:(()->Void)? {
+        guard let p=previewProject,selected != p.id else{return nil}
+        return {goToProject(p)}
+    }
+    var shown:[LocalProject] {
+        store.projects.filter{store.isFavourite($0.id)} + store.projects.filter{!store.isFavourite($0.id)}
+    }
+    private var favouriteFiles:[RecentFile] {store.recent.filter{($0.kind == .document || $0.kind == .history) && store.isFavourite($0.file.id)}}
+    private var visibleRecent:[RecentFile] {
+        store.recent.filter{entry in
+            switch recentFilter {
+            case "Documents":return entry.kind == .document || entry.kind == .history
+            case "Builds":return entry.kind == .build
+            case "Media":return entry.kind == .media
+            default:return true
+            }
+        }
+    }
+    var body:some View {
+        GeometryReader { geometry in
+            VStack(spacing:0) {
+                header
+                Divider()
+                if let project {
+                    ScrollView { detail(project).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)}
+                } else {
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:14) {
+                            if searching {
+                                searchResults
+                            } else if tab == .recent {
+                                recentView
+                            } else if tab == .favourites {
+                                favouritesView
+                            } else if tab == .review {
+                                reviewView
+                            } else {
+                                HStack {
+                                    Text("Local projects").font(DashboardType.section)
+                                    Spacer()
+                                    projectSourcesMenu
+                                }
+                                Text("Read-only · directly from local project files").font(DashboardType.body).foregroundStyle(palette.green)
+                                if shown.isEmpty {ContentUnavailableView("No projects",systemImage:"folder",description:Text("Open a local project in Codex or add a project folder."))}
+                                LazyVGrid(columns:[GridItem(.adaptive(minimum: min(300, max(190,geometry.size.width-44))),spacing:14)],spacing:14) {
+                                    ForEach(shown){ project in projectCard(project) }
+                                }
+                            }
+                        }.padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)
+                    }
+                }
+                Divider()
+                HStack(spacing:8){
+                    Circle().fill(palette.green).frame(width:7,height:7)
+                    Text("Local files only").font(DashboardType.caption.weight(.medium))
+                    Spacer()
+                    if let date=store.lastRefresh {Text("Refreshed "+date.formatted(date:.omitted,time:.shortened)).font(DashboardType.caption)}
+                }.padding(.horizontal,16).padding(.vertical,9).foregroundStyle(palette.muted)
+            }.foregroundStyle(palette.text).background(palette.paper)
+            .disabled(document != nil || gallery != nil || buildDetail != nil)
+        }.frame(minWidth:420,minHeight:420).font(DashboardType.body).defaultFocus($searchFocused,true)
+        .task(id:input) {
+            let request=input,snapshot=store.searchIndex
+            if !searching {hits=[];lastQuery="";return}
+            let results=await Task.detached(priority:.userInitiated){snapshot.matches(request.query,includeHistory:request.history)}.value
+            if !Task.isCancelled && input==request {hits=results;lastQuery=request.query}
+        }
+        .onAppear{
+            if autoRefresh {
+                store.start()
+                if selected==nil {searchFocused=true}
+            }
+        }.onDisappear{if autoRefresh{store.stop()}}
+        .onChange(of:store.projects){_,new in
+            if let selected, !new.contains(where:{$0.id==selected}) {self.selected=nil;closePreview()}
+            if let previewProjectID,!new.contains(where:{$0.id==previewProjectID}) {closePreview()}
+        }
+        .overlay {
+            if let project=previewProject, let file=document {
+                GeometryReader { geometry in
+                    ZStack {
+                        Color.black.opacity(0.48).onTapGesture {closePreview()}
+                        ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery)
+                            .frame(width:min(850,geometry.size.width-26),height:min(850,geometry.size.height-26))
+                            .clipShape(RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                    }
+                }
+            } else if let project=previewProject, let requested=buildDetail {
+                GeometryReader { geometry in
+                    ZStack {
+                        Color.black.opacity(0.48).onTapGesture {closePreview()}
+                        VStack(alignment:.leading,spacing:14){
+                            HStack{
+                                Text("Build details").font(DashboardType.section)
+                                Spacer()
+                                if let openPreviewProject {Button("Open project",action:openPreviewProject)}
+                                Button("Done"){closePreview()}.keyboardShortcut(.cancelAction)
+                            }
+                            Divider()
+                            if let file=project.builds.first(where:{$0.id==requested.id}) {
+                                BuildCard(file:file,project:project,store:store,palette:palette)
+                                Text("Tested is your manual review marker for this specific local build, not an automated test result. Ordinary rebuilds are detected from bundle and key file metadata; it is not a content-integrity check.").font(DashboardType.caption).foregroundStyle(palette.muted)
+                            } else {
+                                Text("This build is no longer available.").foregroundStyle(palette.muted)
+                            }
+                        }.padding(20).frame(width:min(620,geometry.size.width-26))
+                            .background(palette.paper,in:RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                    }
+                }
+            } else if let project=previewProject, let session=gallery {
+                GeometryReader { geometry in
+                    ZStack {
+                        Color.black.opacity(0.48).onTapGesture {closePreview()}
+                        VStack(spacing:10){
+                            HStack{
+                                VStack(alignment:.leading,spacing:2) {
+                                    Text(session.current.name).font(DashboardType.heading).lineLimit(1)
+                                    Text(project.name+" · \(session.index+1) of \(session.items.count) previews").font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
+                                    if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
+                                }
+                                Spacer()
+                                Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}.help("Open in default app")
+                                Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
+                                Button("Done"){closePreview()}
+                            }
+                            HStack(spacing:6) {
+                                Button{advanceGallery(-1)}label:{
+                                    Image(systemName:"chevron.left").font(.title2.weight(.semibold)).frame(width:34,height:60)
+                                }.buttonStyle(.borderless).disabled(session.items.count<2)
+                                    .accessibilityLabel("Previous preview").help("Previous preview (Left Arrow)")
+                                MediaPreview(file:session.current,root:project.root,close:{closePreview()})
+                                    .id(session.current.id).frame(maxWidth:.infinity,maxHeight:.infinity)
+                                Button{advanceGallery(1)}label:{
+                                    Image(systemName:"chevron.right").font(.title2.weight(.semibold)).frame(width:34,height:60)
+                                }.buttonStyle(.borderless).disabled(session.items.count<2)
+                                    .accessibilityLabel("Next preview").help("Next preview (Right Arrow)")
+                            }
+                            Text("←  →  Browse previews   ·   Esc to close").font(DashboardType.caption).foregroundStyle(palette.muted)
+                        }.padding(16).frame(width:min(1100,geometry.size.width-26),height:min(850,geometry.size.height-26))
+                            .font(DashboardType.body).foregroundStyle(palette.text).background(palette.paper,in:RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                            .background(GalleryKeys(onStep:{advanceGallery($0)},onClose:{closePreview()}).allowsHitTesting(false))
+                    }
+                }
+            }
+        }
+    }
+    private func advanceGallery(_ step:Int) {
+        // Read and advance the current state, never a file captured in an earlier render.
+        guard var current=gallery else{return}
+        current.advance(step)
+        gallery=current
+    }
+    var header:some View {
+        VStack(spacing:8) {
+            GeometryReader { geometry in
+                // Equal side columns keep the clock exactly centred, even with a back button.
+                let clockWidth:CGFloat = 146
+                let sideWidth=max(0,(geometry.size.width-clockWidth-18)/2)
+                HStack(spacing:9){
+                    HStack(spacing:6){
+                        if project != nil {Button{selected=nil} label:{Image(systemName:"chevron.left")}.help("All projects")}
+                        VStack(alignment:.leading,spacing:2){
+                            ViewThatFits(in:.horizontal) {
+                                Text("Studio Dashboard").font(.system(size:22,weight:.bold,design:.rounded)).fixedSize(horizontal:true,vertical:false)
+                                Text("Dashboard").font(.system(size:19,weight:.bold,design:.rounded)).lineLimit(1).minimumScaleFactor(0.75)
+                            }
+                            Text(project == nil ? "\(store.projects.count) projects · favourites first" : project!.name).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
+                        }
+                    }.frame(width:sideWidth,alignment:.leading)
+                    TimelineView(.everyMinute){ ctx in
+                        VStack(alignment:.center,spacing:2){
+                            Text(ctx.date.formatted(.dateTime.hour().minute())).font(.system(size:palette.dark ? 17:19,weight:palette.dark ? .semibold:.bold,design:.monospaced)).monospacedDigit().foregroundStyle(palette.color(palette.dark ? 0xeeb45c:0x673707))
+                            Text(ctx.date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).year())).font(DashboardType.small).foregroundStyle(palette.color(palette.dark ? 0xb6a38d:0x786951)).lineLimit(1).minimumScaleFactor(0.8)
+                        }.accessibilityLabel("Local date and time "+ctx.date.formatted(date:.complete,time:.shortened))
+                    }.frame(width:clockWidth)
+                    Menu {
+                        Picker("Appearance",selection:Binding(get:{store.theme},set:{store.setTheme($0)})) {
+                            ForEach(DashboardTheme.allCases,id:\.self){theme in
+                                Label(theme == .auto ? "Auto (System)":theme.rawValue,systemImage:theme.symbol).tag(theme)
+                            }
+                        }.pickerStyle(.inline)
+                    } label: {
+                        Label(store.theme.rawValue,systemImage:store.theme.symbol)
+                            .font(DashboardType.caption).lineLimit(1)
+                    }.menuStyle(.borderlessButton).fixedSize()
+                        .accessibilityLabel("Appearance: "+store.theme.rawValue)
+                        .help("Choose Auto, Dark or Light appearance")
+                        .frame(width:sideWidth,alignment:.trailing)
+                }.frame(maxHeight:.infinity)
+            }.frame(height:43)
+            if project == nil {
+                HStack(spacing:8) {
+                    Image(systemName:"magnifyingglass").foregroundStyle(palette.muted)
+                    TextField("Search projects, files and documents",text:$search).textFieldStyle(.roundedBorder).font(DashboardType.body).controlSize(.large).focused($searchFocused)
+                    if searching {Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.borderless).accessibilityLabel("Clear search")}
+                    Toggle("Include history",isOn:Binding(get:{store.includeHistory},set:{store.setHistory($0)})).toggleStyle(.checkbox).font(DashboardType.caption)
+                }
+                if !searching {
+                    browseTabs
+                }
+            }
+        }.padding(13)
+    }
+
+    private var projectSourcesMenu:some View {
+        Menu {
+            Toggle("Discover Codex projects",isOn:Binding(get:{store.autoDiscoverCodex},set:{store.setAutoDiscoverCodex($0)}))
+            Button{store.addProjectFolder()}label:{Label("Add project folder…",systemImage:"folder.badge.plus")}
+            if !store.customFolders.isEmpty {
+                Menu("Remove added folder") {
+                    ForEach(store.customFolders,id:\.self){path in
+                        Button(path){store.removeProjectFolder(path)}
+                    }
+                }
+            }
+            Text(store.codexDiscoveryStatus)
+            Text("Also discovers folders in ~/Projects")
+        } label: {
+            Label("Project folders",systemImage:"folder.badge.gearshape").font(DashboardType.caption)
+        }.menuStyle(.borderlessButton).fixedSize()
+            .help("Choose project discovery sources and optional custom folders")
+    }
+
+    private var browseTabs:some View {
+        let count=store.reviewQueue.count
+        return HStack(spacing:4){
+            ForEach(HomeTab.allCases,id:\.self){item in
+                let pending=item == .review && count>0
+                let active=tab==item
+                let amber=palette.color(0xeeb45c)
+                let ink=palette.color(0x2f2113)
+                Button{tab=item}label:{
+                    HStack(spacing:5){
+                        if pending {Image(systemName:"tray.full.fill").font(DashboardType.small.weight(.semibold))}
+                        Text(item.rawValue).font(DashboardType.caption.weight(active || pending ? .semibold:.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        if pending {
+                            Text(count>99 ? "99+" : String(count)).font(DashboardType.small.weight(.bold)).monospacedDigit()
+                                .padding(.horizontal,6).padding(.vertical,2).foregroundStyle(amber).background(ink,in:Capsule())
+                        }
+                    }.frame(maxWidth:.infinity,minHeight:30)
+                        .padding(.horizontal,4)
+                        .foregroundStyle(pending ? ink : palette.text)
+                        .background(pending ? amber : active ? palette.text.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(active && pending ? ink.opacity(0.65):Color.clear,lineWidth:1.5))
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(pending ? "Review, \(count) awaiting review":item.rawValue)
+                    .accessibilityAddTraits(active ? [.isSelected]:[])
+                    .help(pending ? "\(count) builds need your review":"Show "+item.rawValue.lowercased())
+            }
+        }.padding(3).frame(maxWidth:550).background(palette.card,in:RoundedRectangle(cornerRadius:10))
+            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(palette.line))
+    }
+    var searchResults:some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack {
+                Text("Search results").font(DashboardType.heading)
+                Spacer()
+                if store.indexing || lastQuery != search {ProgressView().controlSize(.small);Text("Updating…").font(DashboardType.caption)}
+                else {Text("\(hits.filter{store.includeHistory || $0.record.kind != .history}.count) matches").font(DashboardType.caption).foregroundStyle(palette.muted)}
+            }
+            if hits.isEmpty && !store.indexing && lastQuery==search {
+                ContentUnavailableView("No matches",systemImage:"magnifyingglass",description:Text("Try another word or include history."))
+            }
+            LazyVStack(spacing:8){
+                ForEach(hits.filter{store.includeHistory || $0.record.kind != .history}) { hit in
+                    Button{openSearchHit(hit)}label:{
+                        HStack(alignment:.top,spacing:10){
+                            Image(systemName:hit.record.kind.symbol).foregroundStyle(palette.green).frame(width:25)
+                            VStack(alignment:.leading,spacing:5){
+                                Text(hit.record.title).font(DashboardType.heading)
+                                Text(hit.record.kind.rawValue+" · "+hit.record.projectName+(hit.record.kind == .project ? "" : " · "+hit.record.relativePath)).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
+                                if !hit.excerpt.isEmpty {Text(hit.excerpt).font(DashboardType.body).foregroundStyle(palette.muted).lineLimit(3)}
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                            Image(systemName:"chevron.right").foregroundStyle(palette.muted)
+                        }.passiveCard(palette)
+                    }.buttonStyle(.plain).accessibilityLabel(hit.record.title+" in "+hit.record.projectName)
+                }
+            }
+        }
+    }
+    func openSearchHit(_ hit:SearchHit) {
+        guard let p=store.projects.first(where:{$0.id==hit.record.projectID}) else{return}
+        openResult(project:p,kind:hit.record.kind,fileID:hit.record.file?.id,query:search)
+    }
+    /// Opening a file is a modal action, not navigation. Keep the underlying
+    /// scroll view, filter, query, and selection alive until explicitly leaving.
+    private func openResult(project p:LocalProject,kind:LocalSearchKind,fileID:String?,query:String=""){
+        closePreview()
+        switch kind {
+        case .project:goToProject(p)
+        case .document,.history:
+            if let file=p.documents.first(where:{$0.id==fileID}) {previewProjectID=p.id;previewQuery=query;document=file}
+        case .media:
+            if let file=p.media.first(where:{$0.id==fileID}),let session=MediaSession(media:p.media,selected:file) {previewProjectID=p.id;gallery=session}
+        case .build:
+            if let file=p.builds.first(where:{$0.id==fileID}) {previewProjectID=p.id;buildDetail=file}
+        }
+    }
+
+    func star(_ id:String,name:String)->some View {
+        Button{store.toggleFavourite(id)}label:{
+            Image(systemName:store.isFavourite(id) ? "star.fill":"star")
+                .foregroundStyle(store.isFavourite(id) ? Color.orange:palette.muted)
+                .frame(width:25,height:25)
+        }.buttonStyle(.borderless).accessibilityLabel((store.isFavourite(id) ? "Remove favourite ":"Add favourite ")+name)
+            .help(store.isFavourite(id) ? "Remove from favourites":"Add to favourites")
+    }
+    func projectCard(_ p:LocalProject)->some View {
+        VStack(alignment:.leading,spacing:9){
+            HStack{
+                Button{goToProject(p)}label:{
+                    HStack{
+                        Image(systemName:"folder.fill").font(.title2).foregroundStyle(palette.green)
+                        Text(p.name).font(DashboardType.heading).lineLimit(2)
+                        Spacer(minLength:2)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(p.name)
+                star(p.id,name:p.name)
+            }
+            Button{goToProject(p)}label:{
+                VStack(alignment:.leading,spacing:9){
+                    Text((try? AttributedString(markdown:p.summary,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(p.summary)).font(DashboardType.body).lineLimit(4).foregroundStyle(palette.muted).multilineTextAlignment(.leading)
+                    Spacer(minLength:0)
+                    HStack{Label("\(p.documents.count) docs",systemImage:"doc.text");Label("\(p.builds.count) builds",systemImage:"shippingbox");Spacer();Image(systemName:"chevron.right").foregroundStyle(palette.muted)}
+                        .font(DashboardType.caption)
+                    if let date=p.modified{Text("Files updated "+date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted)}
+                    if let count=store.unread(p) {
+                        if count>0 {Label("\(count) new or changed",systemImage:"circle.fill").font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)}
+                    } else {Label("New project",systemImage:"sparkle").font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)}
+                }.frame(maxWidth:.infinity,minHeight:116,alignment:.topLeading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Open "+p.name)
+        }.frame(maxWidth:.infinity,minHeight:162,alignment:.topLeading).passiveCard(palette)
+    }
+    func openEntry(_ entry:RecentFile) {
+        guard let p=store.projects.first(where:{$0.id==entry.projectID}) else{return}
+        openResult(project:p,kind:entry.kind,fileID:entry.file.id)
+    }
+    func entryRow(_ entry:RecentFile,allowUnpin:Bool=false,thumbnail:Bool=false)->some View {
+        HStack(spacing:10){
+            Button{openEntry(entry)}label:{
+                HStack(alignment:.top,spacing:12) {
+                    if thumbnail && entry.kind == .media && ProjectScanner.imageExts.contains(entry.file.url.pathExtension.lowercased()),
+                       let p=store.projects.first(where:{$0.id==entry.projectID}) {
+                        PassiveThumbnail(file:entry.file,root:p.root,size:240).frame(width:86,height:54)
+                            .background(palette.paper,in:RoundedRectangle(cornerRadius:6)).clipShape(RoundedRectangle(cornerRadius:6))
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:24)
+                    }
+                    VStack(alignment:.leading,spacing:4){
+                        Text(entry.file.name).font(DashboardType.subheading).lineLimit(2)
+                        Text(entry.projectName+" · "+entry.kind.rawValue).font(DashboardType.caption).foregroundStyle(palette.muted)
+                        Text(entry.file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)
+                        if entry.kind == .build {
+                            Label(store.reviewState(entry.file).rawValue,systemImage:store.reviewState(entry.file).symbol).font(DashboardType.caption).foregroundStyle(store.reviewState(entry.file) == .tested ? palette.green:palette.muted)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    Image(systemName:"chevron.right").foregroundStyle(palette.muted)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
+            if allowUnpin {star(entry.file.id,name:entry.file.name)}
+        }.passiveCard(palette)
+    }
+    var recentView:some View {
+        VStack(alignment:.leading,spacing:12){
+            Text("Recent activity").font(DashboardType.section)
+            Text("Latest file changes across your projects. Based on saved file timestamps, not agent activity or a historical log.").font(DashboardType.body).foregroundStyle(palette.muted)
+            Picker("Filter",selection:$recentFilter){
+                ForEach(["All","Documents","Builds","Media"],id:\.self){Text($0).tag($0)}
+            }.pickerStyle(.segmented).labelsHidden()
+            if visibleRecent.isEmpty {ContentUnavailableView("No matching activity",systemImage:"clock")}
+            LazyVStack(spacing:8){
+                // Metadata is already cached; the lazy stack creates rows and starts thumbnails as needed.
+                ForEach(visibleRecent){entry in entryRow(entry,thumbnail:true)}
+            }
+        }
+    }
+
+    var reviewView:some View {
+        let queue=store.reviewQueue
+        let ids=queue.map(\.projectID).reduce(into:[String]()){if !$0.contains($1){$0.append($1)}}
+        return VStack(alignment:.leading,spacing:12){
+            Text("Build review queue").font(DashboardType.section)
+            Text("Builds not marked tested, or changed since your last test. Only your explicit test marks clear this list.").foregroundStyle(palette.muted)
+            if queue.isEmpty {
+                ContentUnavailableView("No builds awaiting review",systemImage:"checkmark.circle",description:Text("All currently discovered builds have been marked tested."))
+            }
+            ForEach(ids,id:\.self){id in
+                if let p=store.projects.first(where:{$0.id==id}) {
+                    VStack(alignment:.leading,spacing:8){
+                        HStack {
+                            Text(p.name).font(DashboardType.heading)
+                            Spacer()
+                            Button("Open project"){goToProject(p)}
+                        }
+                        ForEach(queue.filter{$0.projectID==id}){entry in entryRow(entry)}
+                        let clips=p.media.filter{ProjectScanner.videoExts.contains($0.url.pathExtension.lowercased()) || UTType(filenameExtension:$0.url.pathExtension)?.conforms(to:.movie)==true}.prefix(3)
+                        if !clips.isEmpty {
+                            Text("Recent project clips").font(DashboardType.subheading)
+                            Text("These are from the project; a clip may not match a particular build.").font(DashboardType.caption).foregroundStyle(palette.muted)
+                            ForEach(Array(clips)){file in
+                                entryRow(RecentFile(projectID:p.id,projectName:p.name,file:file,kind:.media))
+                            }
+                        }
+                    }.padding(12).background(palette.card,in:RoundedRectangle(cornerRadius:14)).overlay(RoundedRectangle(cornerRadius:14).strokeBorder(palette.line))
+                }
+            }
+        }
+    }
+    var favouritesView:some View {
+        VStack(alignment:.leading,spacing:12){
+            Text("Favourites").font(DashboardType.section)
+            Text("Star a project or document to keep it close. Favourites are saved on this Mac.").foregroundStyle(palette.muted)
+            let pins=shown.filter{store.isFavourite($0.id)}
+            if pins.isEmpty && favouriteFiles.isEmpty {ContentUnavailableView("No favourites yet",systemImage:"star",description:Text("Use the star next to any project or document."))}
+            if !pins.isEmpty {
+                Text("Projects").font(DashboardType.heading)
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:280),spacing:12)],spacing:12){ForEach(pins){projectCard($0)}}
+            }
+            if !favouriteFiles.isEmpty {
+                Text("Documents").font(DashboardType.heading)
+                LazyVStack(spacing:8){ForEach(favouriteFiles){entryRow($0,allowUnpin:true)}}
+            }
+        }
+    }
+    func detail(_ p:LocalProject)->some View {
+        VStack(alignment:.leading,spacing:15){
+            HStack{
+                VStack(alignment:.leading,spacing:4){
+                    Text(p.name).font(DashboardType.title)
+                    Text(p.root.path).font(DashboardType.caption).foregroundStyle(palette.muted).textSelection(.enabled)
+                }
+                Spacer()
+                star(p.id,name:p.name)
+                Button("Open folder"){NSWorkspace.shared.open(p.root)}
+            }
+            if let count=changesAtEntry,count>0 {
+                Label("\(count) new or changed files since your last visit",systemImage:"clock.arrow.circlepath")
+                    .font(DashboardType.subheading).foregroundStyle(palette.green).frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if let git=p.git {
+                VStack(alignment:.leading,spacing:4){
+                    Label(git.label,systemImage:"arrow.triangle.branch").font(DashboardType.subheading)
+                    Text("Git checked "+git.checked.formatted(date:.abbreviated,time:.shortened)+" · updates automatically").font(DashboardType.caption).foregroundStyle(palette.muted)
+                }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+            }
+            VStack(alignment:.leading,spacing:8){
+                Label("Current status & next step",systemImage:"list.bullet.clipboard").font(DashboardType.heading)
+                Text((try? AttributedString(markdown:p.summary,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(p.summary)).font(DashboardType.body).textSelection(.enabled)
+                if let status=p.status{Button("Read complete status"){document=status}}
+            }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+            VStack(alignment:.leading,spacing:10){
+                Label("Project documents",systemImage:"doc.text").font(DashboardType.heading)
+                if p.documents.isEmpty{Text("No recognised project documents.").foregroundStyle(palette.muted)}
+                ForEach(p.documents){file in
+                    HStack{
+                        Button{document=file}label:{Label(file.prettyName,systemImage:file.name.uppercased()=="HISTORY.MD" ? "clock.arrow.circlepath":"doc.text")}.buttonStyle(.plain)
+                        star(file.id,name:file.name)
+                        Spacer()
+                        Text(file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)
+                        Button{NSWorkspace.shared.activateFileViewerSelecting([file.url])}label:{Image(systemName:"folder")}.buttonStyle(.borderless).help("Reveal in Finder")
+                    }.padding(.vertical,3)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+            VStack(alignment:.leading,spacing:10){
+                Label("Builds & deliverables",systemImage:"shippingbox").font(DashboardType.heading)
+                if p.builds.isEmpty{Text("No app or package found in the project or standard build folders.").foregroundStyle(palette.muted)}
+                ForEach(p.builds){file in
+                    BuildCard(file:file,project:p,store:store,palette:palette)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+            VStack(alignment:.leading,spacing:10){
+                Label("Recent media & previews",systemImage:"photo.on.rectangle").font(DashboardType.heading)
+                if p.media.isEmpty{Text("No previews found in standard preview folders.").foregroundStyle(palette.muted)}
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:140),spacing:10)],spacing:12){
+                    ForEach(p.media){file in
+                        Button {
+                            gallery=MediaSession(media:p.media,selected:file)
+                        }label:{
+                            VStack(alignment:.leading,spacing:4){
+                                PassiveThumbnail(file:file,root:p.root,size:450).frame(height:95).background(palette.paper,in:RoundedRectangle(cornerRadius:8)).clipShape(RoundedRectangle(cornerRadius:8))
+                                Text(file.name).font(DashboardType.caption).lineLimit(1)
+                            }
+                        }.buttonStyle(.plain).help(file.url.lastPathComponent)
+                    }
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+        }
+    }
+}
+
+struct BuildCard:View {
+    let file:LocalFile
+    let project:LocalProject
+    @ObservedObject var store:PassiveStore
+    let palette:PassivePalette
+    @PassiveState private var size:Int64?
+    @PassiveState private var loading=true
+    private var review:BuildReviewState {store.reviewState(file)}
+    var body:some View {
+        VStack(alignment:.leading,spacing:7) {
+            Label(file.name,systemImage:file.url.pathExtension.lowercased()=="app" ? "app.dashed":"archivebox")
+                .font(DashboardType.subheading).textSelection(.enabled)
+            Text(file.url.path.replacingOccurrences(of:project.root.path+"/",with:"")).font(DashboardType.caption).foregroundStyle(palette.muted).textSelection(.enabled)
+            Text((file.build?.label ?? "Version not supplied")+" · "+file.modified.formatted(date:.abbreviated,time:.shortened))
+                .font(DashboardType.caption).foregroundStyle(palette.muted)
+            Text(size.map{ByteCountFormatter.string(fromByteCount:$0,countStyle:.file)} ?? (loading ? "Calculating size…" : "Size unavailable")).font(DashboardType.caption).foregroundStyle(palette.muted)
+            Label(review.rawValue,systemImage:review.symbol).font(DashboardType.caption.weight(.medium))
+                .foregroundStyle(review == .tested ? palette.green:review == .changed ? Color.orange:palette.muted)
+            if let marked=store.preferences.reviews[file.id] {
+                Text("Last marked "+marked.tested.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted)
+            }
+            ViewThatFits(in:.horizontal){
+                HStack(spacing:8){actions}
+                VStack(alignment:.leading,spacing:6){actions}
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
+            .background(palette.paper,in:RoundedRectangle(cornerRadius:9))
+            .task(id:file) {
+                size=nil;loading=true
+                let value=await BuildSizeCache.shared.size(file,root:project.root)
+                if !Task.isCancelled {size=value;loading=false}
+            }
+    }
+    @ViewBuilder var actions:some View {
+        if review != .tested {
+            Button("Mark tested"){store.markTested(file)}.help("Record that you personally tested this build")
+        } else {
+            Button("Clear tested mark"){store.clearTested(file)}
+        }
+        Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([file.url])}
+    }
+}
+
+@main struct PassiveDashboard:App {
+    @StateObject private var store=PassiveStore()
+    init(){
+        if let flag=CommandLine.arguments.firstIndex(of:"--render-preview"),CommandLine.arguments.count>flag+1 {
+            do {try renderPassivePreviews(to:URL(fileURLWithPath:CommandLine.arguments[flag+1],isDirectory:true));exit(0)}
+            catch {print("Preview fail: \(error)");exit(1)}
+        }
+        if CommandLine.arguments.contains("--inspect") {
+            let preferences=DashboardPreferences.load()
+            let locations=ProjectDiscovery.discover(container:ProjectScanner.defaultRoot,auto:preferences.discoverCodex ?? true,custom:preferences.customProjectPaths ?? [])
+            let projects=ProjectScanner.scanLocations(locations,checkGit:true)
+            for p in projects {print("\(p.name) | documents=\(p.documents.map(\.name).joined(separator:",")) | builds=\(p.builds.count) | media=\(p.media.count) | \(p.git?.label ?? "No Git repository")")}
+            exit(projects.isEmpty ? 1:0)
+        }
+        if CommandLine.arguments.contains("--self-test") {
+            do { try PassiveChecks.run(); print("PASS: passive project scanner");exit(0) }
+            catch {print("FAIL: \(error)");exit(1)}
+        }
+    }
+    var body:some Scene {
+        WindowGroup{PassiveHome(store:store).environment(\.colorScheme,store.resolvedScheme)}.defaultSize(width:900,height:720)
+    }
+}
+
+
+@MainActor func renderPassivePreviews(to directory:URL)throws {
+    try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+    let store=PassiveStore()
+    store.projects=ProjectScanner.scanLocations(ProjectDiscovery.discover(container:store.root,auto:store.autoDiscoverCodex,custom:store.customFolders),checkGit:true)
+    store.lastRefresh=Date()
+    guard let first=store.projects.first else{throw PassiveChecks.Failure(description:"no local projects")}
+    for (name,selected,width,height) in [("overview",nil as String?,900,720),("farm",first.id,900,720),("compact",first.id,465,680)] {
+        let renderer=ImageRenderer(content:PassiveHome(store:store,initialProject:selected,autoRefresh:false)
+            .environment(\.colorScheme,.dark).frame(width:CGFloat(width),height:CGFloat(height)))
+        renderer.scale=1
+        guard let image=renderer.cgImage else{throw PassiveChecks.Failure(description:"render unavailable")}
+        let rep=NSBitmapImageRep(cgImage:image)
+        guard let png=rep.representation(using:.png,properties:[:]) else{throw PassiveChecks.Failure(description:"PNG unavailable")}
+        try png.write(to:directory.appendingPathComponent(name+".png"))
+        print(name,rep.pixelsWide,rep.pixelsHigh)
+    }
+}

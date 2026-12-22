@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest an improvement
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Use a fictional example rather than private project details.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Suggested behaviour
+      description: Studio Dashboard is local-first and read-only.
+    validations:
+      required: true

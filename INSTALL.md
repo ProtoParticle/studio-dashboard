@@ -1,0 +1,83 @@
+# Install Studio Dashboard on macOS
+
+Studio Dashboard is a native, read-only Mac app. It does not require a ChatGPT subscription, API key, paid models, a Codex subscription, a local server or third-party dependencies. Codex itself is optional.
+
+## Requirements
+
+| Requirement | Details |
+| --- | --- |
+| Operating system | macOS 15 (Sequoia) or later is the compiled minimum. The current release was runtime-tested on Apple Silicon with macOS 27; older OS versions are not independently verified yet. |
+| Hardware | Apple Silicon (arm64) or Intel (x86_64). The preview ZIP contains both native slices; Intel has been compiled and signature-checked but not runtime-tested. |
+| Disk space | The app bundle is approximately 10 MB when extracted. Building from source needs additional space for the compiler/SDK and temporary Swift module cache. |
+| Build tools (source installation only) | A compatible macOS SDK and Swift compiler from Apple Command Line Tools or Xcode (Swift 6 or newer). The actual release was built with Xcode 27.3. A Git client is useful but not required if downloading source as a ZIP. |
+| Permissions | Ordinary access to the user's chosen project folders. macOS may prompt when projects are in privacy-protected locations. No Full Disk Access or administrator privileges are required by the app. |
+
+## Recommended: build and install from source
+
+This is the reliable local-build route because the public preview binary is not notarised.
+
+1. Install Apple Command Line Tools, if not already installed, using Terminal:
+
+   ```sh
+   xcode-select --install
+   ```
+
+   Follow Apple's normal installation prompts. If the tools are too old for your macOS or the build reports an SDK/Swift incompatibility, update the Command Line Tools or install a compatible version of Xcode. No other packages are needed.
+
+2. Download the repository's source ZIP using **Code → Download ZIP** and extract it, or clone it:
+
+   ```sh
+   git clone https://github.com/ProtoParticle/studio-dashboard.git
+   cd studio-dashboard
+   ```
+
+   If you downloaded the ZIP instead, open Terminal in the extracted folder containing `install.sh`.
+
+3. Build, verify and install into your own Applications folder:
+
+   ```sh
+   sh install.sh
+   ```
+
+   The script compiles for this Mac's native architecture, signs the local build ad hoc, runs the isolated self-tests, copies the app to `~/Applications/Studio Dashboard.app` and verifies the copied bundle. It stops rather than overwriting an existing app. No administrator access is needed.
+
+4. In Finder, choose **Go → Go to Folder**, enter `~/Applications`, and open **Studio Dashboard.app**. The app does not launch agents or download tools.
+
+To build without installing, use `sh build.sh`. The output identifies the staged application inside `.build/passive.*/`. To target both processor architectures, use `UNIVERSAL=1 sh build.sh`.
+
+## Optional prebuilt preview ZIP
+
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.1-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+
+```sh
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+A matching checksum verifies that the download matches the published bytes, not that it has been independently security reviewed. Extract the ZIP and move the app to Applications or your personal `~/Applications` folder. The app is ad-hoc signed, **not** Developer ID signed or notarised. Some macOS systems may block opening downloads with this signing status. If that happens, leave security protections enabled and follow the source installation instructions instead.
+
+## First launch and project discovery
+
+- **Projects:** existing local project folders are discovered from Codex's local project registry and `~/Projects`.
+- Use **Project folders → Add project folder…** for a directory stored anywhere else. Select the actual project directory, not its parent containing unrelated folders.
+- Disable **Discover Codex projects** at any time to keep just regular folder discovery. Missing folders are skipped. The directory list is checked about every eight seconds while the window is open.
+- If the registry is missing or an update changes its private schema, your manually selected folders and ordinary `~/Projects` discovery still work. This is not a cloud-project viewer or a tracker of live agent sessions.
+- Add ordinary project files, not special agent reports. Read [Project layout](README.md#how-discovery-works) for recognised document and artifact locations. The app can work with any local project: even an empty folder appears until recognised files are available.
+
+## Upgrading
+
+Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder selections and appearance.
+
+The `install.sh` convenience script is intentionally a first-install tool: it refuses to replace existing bundles. This avoids silently overwriting a working app.
+
+## Uninstalling
+
+Quit the app and move its app bundle to Trash. Your project files stay untouched. Local preferences may remain in macOS UserDefaults; uninstalling does not delete or edit your actual projects or Codex data.
+
+## Troubleshooting
+
+- **No projects:** check that the actual folders still exist; add a project manually using Project folders.
+- **Missing documents, builds or media:** check the recognised names and directories in the README. Arbitrary source files, hidden files, symlinks, rollback folders and cloud-only workspaces are intentionally omitted.
+- **No recognised Codex registry:** use ordinary folder discovery or add folders manually. The registry format is not a stable public API.
+- **Cannot access a selected folder:** macOS may need permission for the ordinary folder you chose; use a folder you can access. Do not broaden access to unrelated files.
+- **Binary blocked by macOS:** build locally with the source instructions. Do not disable macOS security protections.
+- **Build fails:** report the macOS version, Intel/Apple Silicon, Swift version (`swiftc --version`), and relevant error text with personal paths or tokens removed. Never include registry databases, chat logs, real project documents or secrets.

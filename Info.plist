@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Studio Dashboard</string>
+	<key>CFBundleExecutable</key>
+	<string>Dashboard</string>
+	<key>CFBundleIconFile</key>
+	<string>StudioDashboard.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.protoparticle.StudioDashboard</string>
+	<key>CFBundleName</key>
+	<string>Studio Dashboard</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.19.1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>CFBundleVersion</key>
+	<string>56</string>
+</dict>
+</plist>
