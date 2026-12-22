@@ -64,6 +64,7 @@ struct DashboardPreferences: Codable, Equatable {
     var theme:DashboardTheme? = nil
     var discoverCodex:Bool? = nil
     var customProjectPaths:[String]? = nil
+    var projectCollectionPaths:[String]? = nil
     mutating func initializeVisits(_ projects:[LocalProject],at date:Date=Date()) {
         guard visits==nil else{return}
         visits=[:]
@@ -263,16 +264,30 @@ enum ProjectDiscovery {
               !canonical.path.hasPrefix("/Applications/"),!canonical.path.hasPrefix("/usr/") else{return nil}
         return canonical
     }
-    static func locations(container:URL,registry:[ProjectLocation],custom:[String])->[ProjectLocation] {
-        let base=container.standardizedFileURL.resolvingSymlinksInPath()
+    static func collectionRoots(container:URL,additional:[String])->[URL] {
+        var byPath=[String:URL]()
+        // The conventional default and manually selected collections use the same
+        // canonical identity, so selecting a duplicate never creates another scan.
+        if let base=valid(container) {byPath[base.path]=base}
+        for path in additional where path.hasPrefix("/") {
+            if let root=valid(URL(fileURLWithPath:path,isDirectory:true)) {byPath[root.path]=root}
+        }
+        return byPath.values.sorted{$0.path<$1.path}
+    }
+    static func locations(collectionRoots:[URL],registry:[ProjectLocation],custom:[String])->[ProjectLocation] {
+        let collectionIDs=Set(collectionRoots.map(\.path))
         var byPath=[String:ProjectLocation]()
-        for child in ProjectScanner.children(base) where ProjectScanner.safe(child,under:base) {
-            if let root=valid(child) {byPath[root.path]=ProjectLocation(root:root)}
+        for base in collectionRoots {
+            for child in ProjectScanner.children(base) where ProjectScanner.safe(child,under:base) {
+                // Collections themselves are not projects just because they are nested
+                // in another collection; a registered or explicitly added root may still be.
+                if let root=valid(child),!collectionIDs.contains(root.path) {
+                    byPath[root.path]=ProjectLocation(root:root)
+                }
+            }
         }
         for item in registry {
             guard let root=valid(item.root) else{continue}
-            // A registered label wins over the directory's generated label. Multiple
-            // roots are separate cards and duplicate registrations never repeat a card.
             let name=item.name?.trimmingCharacters(in:.whitespacesAndNewlines)
             if byPath[root.path]?.name==nil {
                 byPath[root.path]=ProjectLocation(root:root,name:name?.isEmpty==false ? name:nil)
@@ -285,10 +300,14 @@ enum ProjectDiscovery {
         }
         return byPath.values.sorted{$0.root.path<$1.root.path}
     }
-    static func discover(container:URL,registryDirectory:URL=CodexProjectRegistry.defaultDirectory,auto:Bool,custom:[String])->[ProjectLocation] {
-        let registry=auto ? CodexProjectRegistry.stateFile(in:registryDirectory).flatMap{CodexProjectRegistry.read($0)} ?? [] : []
-        return locations(container:container,registry:registry,custom:custom)
+    static func locations(container:URL,registry:[ProjectLocation],custom:[String],collections:[String]=[])->[ProjectLocation] {
+        locations(collectionRoots:collectionRoots(container:container,additional:collections),registry:registry,custom:custom)
     }
+    static func discover(container:URL,registryDirectory:URL=CodexProjectRegistry.defaultDirectory,auto:Bool,custom:[String],collections:[String]=[])->[ProjectLocation] {
+        let registry=auto ? CodexProjectRegistry.stateFile(in:registryDirectory).flatMap{CodexProjectRegistry.read($0)} ?? [] : []
+        return locations(container:container,registry:registry,custom:custom,collections:collections)
+    }
+
 }
 enum ProjectScanner {
     static let documentNames = ["STATUS.md", "GOALS.md", "BRIEF.md", "HISTORY.md", "README.md", "GAME.md", "ART_DIRECTION.md", "ARCHITECTURE.md", "ROADMAP.md", "DECISIONS.md"]

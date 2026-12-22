@@ -9,7 +9,7 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 ## Features
 
 - Automatic discovery of local Codex project folders and visible directories under `~/Projects`.
-- Optional custom project folders, with an option to disable Codex discovery.
+- Optional individual project folders and **project collections** (discover every immediate subfolder), with an option to disable Codex discovery.
 - Read-only project summaries, Git status, Markdown previews, and live file changes.
 - Search with optional history, in-document Find, match count and navigation.
 - Native image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
@@ -37,13 +37,13 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.1) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.2) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
 ## How discovery works
 
-On the Projects tab, use **Project folders** to toggle automatic Codex discovery or select additional project directories. Existing folders under `~/Projects` are always included. Missing paths and duplicate directory identities are skipped. Removing a custom folder removes only that discovery preference, not the files.
+On the Projects tab, use **Project folders** to toggle automatic Codex discovery or select additional individual project directories or project collections. A collection is any user-selected folder containing project subfolders: choose **Add project collection…** to discover each immediate subfolder automatically. Multiple collections and mounted external drives are supported; nested source folders are not recursively imported. Existing folders under `~/Projects` are always included. Missing paths and duplicate directory identities are skipped; disconnected collections are remembered and rediscovered when available. Removing a custom folder or collection removes only that discovery preference, not the files.
 
 Codex discovery uses a read-only query of the local desktop registry's project names and root paths. This is an internal registry schema, not a guaranteed public interface; if the schema changes, ordinary folder discovery and manually added folders remain available. Cloud-only projects with no local folder are not displayed.
 

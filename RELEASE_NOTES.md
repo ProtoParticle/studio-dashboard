@@ -1,14 +1,12 @@
-# Version 0.19.1 — initial public preview candidate
+# Version 0.19.2 — project collections
 
-Studio Dashboard brings local project notes, builds and previews together in a native macOS window.
+New: **Projects → Project folders → Add project collection…**.
 
-- Automatic discovery of registered local Codex folders and `~/Projects`, plus custom folders.
-- Search and in-document Find, favourites, recent file changes, screenshot/video previews and manual build review.
-- Dark, light and automatic appearance, with incremental file updates and lazy thumbnails.
-- No AI requests, usage allowance, agent reports, telemetry or project modifications.
+Choose a folder that contains multiple projects; Dashboard automatically discovers every immediate project subfolder, including newly created ones. Add multiple collections on local or mounted external drives. Existing Codex discovery, the default folder and individual project selections remain available together, without duplicates. Removing a collection changes only the Dashboard preference and never removes files.
 
-Light-theme date/time header now has a darker, bolder clock for readability.
+- Disconnected collections are remembered and rediscovered when available.
+- File notifications and a lightweight eight-second membership check keep the list current.
+- Collection discovery never recursively imports deeply nested source folders.
+- Existing favourites, review markers and search behaviour are preserved.
 
-The release ZIP is a universal macOS 15+ build. Apple Silicon runtime verification passed; Intel and older operating systems are compile targets, not independently runtime-tested. The binary is ad-hoc signed rather than Developer ID signed or notarised. Build and install from source is the recommended route, with the included install.sh. Read INSTALL.md for the complete requirements and security notes.
-
-All screenshots use fictional sample projects. No personal project files or settings are bundled.
+The universal Mac preview targets macOS 15+ (Apple Silicon runtime-tested; Intel and older macOS are compile targets not independently runtime-tested). The downloadable app is ad-hoc signed, not notarised. Use the included tested source installer if macOS blocks the download; see [INSTALL.md](https://github.com/ProtoParticle/studio-dashboard/blob/v0.19.2/INSTALL.md). No security settings need to be changed.

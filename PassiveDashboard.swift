@@ -92,6 +92,7 @@ extension View {
     private var discoveryTimer:Timer?
     private var discoveryInFlight=false
     private var currentLocations=[ProjectLocation]()
+    private var currentCollectionRoots=[URL]()
     private var lastRegistry=[ProjectLocation]()
     @Published private(set) var codexDiscoveryStatus="Checking local registry…"
     private var queuedEvent:Task<Void,Never>?
@@ -127,40 +128,52 @@ extension View {
     init(root:URL=ProjectScanner.defaultRoot) { self.root=root }
     var autoDiscoverCodex:Bool {preferences.discoverCodex ?? true}
     var customFolders:[String] {preferences.customProjectPaths ?? []}
+    var collectionFolders:[String] {preferences.projectCollectionPaths ?? []}
     func setAutoDiscoverCodex(_ on:Bool) {
         preferences.discoverCodex=on;preferences.save();refresh(git:true)
     }
-    func addProjectFolder() {
+    func addProjectFolder(collection:Bool=false) {
         let panel=NSOpenPanel()
-        panel.title="Add project folder";panel.prompt="Add Folder"
+        panel.title=collection ? "Add project collection" : "Add project folder"
+        panel.message=collection ? "Choose folders whose immediate subfolders are projects. Newly added subfolders will appear automatically." : "Choose an individual project directory."
+        panel.prompt=collection ? "Add Collection":"Add Folder"
         panel.canChooseDirectories=true;panel.canChooseFiles=false
         panel.allowsMultipleSelection=true;panel.canCreateDirectories=false
         panel.begin{[weak self] result in
             guard result == .OK,let self else{return}
-            var paths=self.customFolders
+            var paths=collection ? self.collectionFolders:self.customFolders
+            let base=self.root.standardizedFileURL.resolvingSymlinksInPath().path
             for url in panel.urls {
-                guard let root=ProjectDiscovery.valid(url),!paths.contains(root.path) else{continue}
+                guard let root=ProjectDiscovery.valid(url),!paths.contains(root.path),
+                      !collection || root.path != base else{continue}
                 paths.append(root.path)
             }
-            self.preferences.customProjectPaths=paths;self.preferences.save();self.refresh(git:true)
+            if collection {self.preferences.projectCollectionPaths=paths}
+            else {self.preferences.customProjectPaths=paths}
+            self.preferences.save();self.refresh(git:true)
         }
     }
-    func removeProjectFolder(_ path:String) {
-        preferences.customProjectPaths=customFolders.filter{$0 != path};preferences.save();refresh(git:true)
+    func removeProjectFolder(_ path:String,collection:Bool=false) {
+        if collection {preferences.projectCollectionPaths=collectionFolders.filter{$0 != path}}
+        else {preferences.customProjectPaths=customFolders.filter{$0 != path}}
+        preferences.save();refresh(git:true)
     }
-    private func synchronizeWatchers(_ locations:[ProjectLocation]) {
+    private func synchronizeWatchers(_ locations:[ProjectLocation],collections:[URL]) {
         guard timer != nil else{return}
         let base=root.standardizedFileURL.resolvingSymlinksInPath().path
-        let external=locations.filter{$0.root.deletingLastPathComponent().path != base}
-        let wanted=Set(external.map{$0.root.path})
-        for id in Array(externalWatchers.keys) where !wanted.contains(id) {externalWatchers.removeValue(forKey:id)?.stop()}
-        for item in external where externalWatchers[item.root.path]==nil {
-            let watcher=ProjectChangeWatcher(root:item.root,exactProject:true){[weak self] in Task{@MainActor in self?.changedOnDisk()}}
-            if watcher.start(){externalWatchers[item.root.path]=watcher}
+        let collectionIDs=Set(collections.map(\.path))
+        let external=locations.filter{$0.root.deletingLastPathComponent().path != base && !collectionIDs.contains($0.root.deletingLastPathComponent().path)}
+        var wanted=[String:(URL,Bool)]()
+        for collection in collections where collection.path != base {wanted["collection:"+collection.path]=(collection,false)}
+        for item in external {wanted["project:"+item.root.path]=(item.root,true)}
+        for id in Array(externalWatchers.keys) where wanted[id]==nil {externalWatchers.removeValue(forKey:id)?.stop()}
+        for (id,entry) in wanted where externalWatchers[id]==nil {
+            let watcher=ProjectChangeWatcher(root:entry.0,exactProject:entry.1){[weak self] in Task{@MainActor in self?.changedOnDisk()}}
+            if watcher.start(){externalWatchers[id]=watcher}
         }
     }
-    private func discovery() async -> [ProjectLocation] {
-        let base=root,auto=autoDiscoverCodex,custom=customFolders,old=lastRegistry
+    private func discovery() async -> (locations:[ProjectLocation],collections:[URL]) {
+        let base=root,auto=autoDiscoverCodex,custom=customFolders,selectedCollections=collectionFolders,old=lastRegistry
         let result=await Task.detached(priority:.utility) {
             let registry:[ProjectLocation],status:String
             if !auto {registry=[];status="Codex discovery off"}
@@ -169,13 +182,14 @@ extension View {
                 if let available=CodexProjectRegistry.read(database) {registry=available;status="Codex registry connected"}
                 else {registry=old;status="Codex registry unavailable · using cached paths"}
             } else {registry=[];status="No local Codex registry found"}
-            return (ProjectDiscovery.locations(container:base,registry:registry,custom:custom),registry,status)
+            let collections=ProjectDiscovery.collectionRoots(container:base,additional:selectedCollections)
+            return (ProjectDiscovery.locations(collectionRoots:collections,registry:registry,custom:custom),registry,status,collections)
         }.value
-        if auto==autoDiscoverCodex && custom==customFolders {
+        if auto==autoDiscoverCodex && custom==customFolders && selectedCollections==collectionFolders {
             lastRegistry=result.1
             if codexDiscoveryStatus != result.2 {codexDiscoveryStatus=result.2}
         }
-        return result.0
+        return (result.0,result.3)
     }
     private func pollDiscovery() {
         guard !refreshing,!discoveryInFlight else{return}
@@ -184,7 +198,7 @@ extension View {
             let found=await discovery()
             discoveryInFlight=false
             guard timer != nil else{return}
-            if found != currentLocations {refresh(git:true)}
+            if found.locations != currentLocations || found.collections != currentCollectionRoots {refresh(git:true)}
         }
     }
     func refresh(git:Bool=false) {
@@ -194,9 +208,9 @@ extension View {
         if git {lastGitRefresh=Date()}
         let previous=projects
         Task {
-            let locations=await discovery()
-            let result=await Task.detached(priority:.utility){ProjectScanner.scanLocations(locations,previous:previous,checkGit:git)}.value
-            currentLocations=locations;synchronizeWatchers(locations)
+            let found=await discovery()
+            let result=await Task.detached(priority:.utility){ProjectScanner.scanLocations(found.locations,previous:previous,checkGit:git)}.value
+            currentLocations=found.locations;currentCollectionRoots=found.collections;synchronizeWatchers(found.locations,collections:found.collections)
             if !result.isEmpty && preferences.visits==nil {preferences.initializeVisits(result);preferences.save()}
             if projects != result { projects=result;recent=RecentFile.entries(result);rebuildIndex() }
             lastRefresh=Date(); refreshing=false
@@ -607,7 +621,7 @@ struct PassiveHome: View {
                                     projectSourcesMenu
                                 }
                                 Text("Read-only · directly from local project files").font(DashboardType.body).foregroundStyle(palette.green)
-                                if shown.isEmpty {ContentUnavailableView("No projects",systemImage:"folder",description:Text("Open a local project in Codex or add a project folder."))}
+                                if shown.isEmpty {ContentUnavailableView("No projects",systemImage:"folder",description:Text("Open a local project in Codex or add a project folder or collection."))}
                                 LazyVGrid(columns:[GridItem(.adaptive(minimum: min(300, max(190,geometry.size.width-44))),spacing:14)],spacing:14) {
                                     ForEach(shown){ project in projectCard(project) }
                                 }
@@ -772,10 +786,18 @@ struct PassiveHome: View {
         Menu {
             Toggle("Discover Codex projects",isOn:Binding(get:{store.autoDiscoverCodex},set:{store.setAutoDiscoverCodex($0)}))
             Button{store.addProjectFolder()}label:{Label("Add project folder…",systemImage:"folder.badge.plus")}
+            Button{store.addProjectFolder(collection:true)}label:{Label("Add project collection…",systemImage:"folder.fill.badge.plus")}
             if !store.customFolders.isEmpty {
-                Menu("Remove added folder") {
+                Menu("Remove project folder") {
                     ForEach(store.customFolders,id:\.self){path in
                         Button(path){store.removeProjectFolder(path)}
+                    }
+                }
+            }
+            if !store.collectionFolders.isEmpty {
+                Menu("Remove project collection") {
+                    ForEach(store.collectionFolders,id:\.self){path in
+                        Button(path){store.removeProjectFolder(path,collection:true)}
                     }
                 }
             }
@@ -1108,7 +1130,7 @@ struct BuildCard:View {
         }
         if CommandLine.arguments.contains("--inspect") {
             let preferences=DashboardPreferences.load()
-            let locations=ProjectDiscovery.discover(container:ProjectScanner.defaultRoot,auto:preferences.discoverCodex ?? true,custom:preferences.customProjectPaths ?? [])
+            let locations=ProjectDiscovery.discover(container:ProjectScanner.defaultRoot,auto:preferences.discoverCodex ?? true,custom:preferences.customProjectPaths ?? [],collections:preferences.projectCollectionPaths ?? [])
             let projects=ProjectScanner.scanLocations(locations,checkGit:true)
             for p in projects {print("\(p.name) | documents=\(p.documents.map(\.name).joined(separator:",")) | builds=\(p.builds.count) | media=\(p.media.count) | \(p.git?.label ?? "No Git repository")")}
             exit(projects.isEmpty ? 1:0)
@@ -1127,7 +1149,7 @@ struct BuildCard:View {
 @MainActor func renderPassivePreviews(to directory:URL)throws {
     try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
     let store=PassiveStore()
-    store.projects=ProjectScanner.scanLocations(ProjectDiscovery.discover(container:store.root,auto:store.autoDiscoverCodex,custom:store.customFolders),checkGit:true)
+    store.projects=ProjectScanner.scanLocations(ProjectDiscovery.discover(container:store.root,auto:store.autoDiscoverCodex,custom:store.customFolders,collections:store.collectionFolders),checkGit:true)
     store.lastRefresh=Date()
     guard let first=store.projects.first else{throw PassiveChecks.Failure(description:"no local projects")}
     for (name,selected,width,height) in [("overview",nil as String?,900,720),("farm",first.id,900,720),("compact",first.id,465,680)] {

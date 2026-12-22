@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.1-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.2-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -58,14 +58,16 @@ A matching checksum verifies that the download matches the published bytes, not 
 ## First launch and project discovery
 
 - **Projects:** existing local project folders are discovered from Codex's local project registry and `~/Projects`.
-- Use **Project folders → Add project folder…** for a directory stored anywhere else. Select the actual project directory, not its parent containing unrelated folders.
+- Use **Project folders → Add project folder…** for an individual project directory stored anywhere else.
+- Use **Project folders → Add project collection…** for a folder containing multiple projects, such as `~/Development` or a dedicated folder on an external drive. Each immediate subfolder is discovered, including new folders created later. You can select multiple collections. Nested source folders are not discovered recursively.
+- Use **Remove project collection** or **Remove project folder** to stop discovering a source; this never deletes any files. If a project is also registered through another source, it remains visible. A disconnected collection is remembered and will reappear automatically when available.
 - Disable **Discover Codex projects** at any time to keep just regular folder discovery. Missing folders are skipped. The directory list is checked about every eight seconds while the window is open.
 - If the registry is missing or an update changes its private schema, your manually selected folders and ordinary `~/Projects` discovery still work. This is not a cloud-project viewer or a tracker of live agent sessions.
 - Add ordinary project files, not special agent reports. Read [Project layout](README.md#how-discovery-works) for recognised document and artifact locations. The app can work with any local project: even an empty folder appears until recognised files are available.
 
 ## Upgrading
 
-Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder selections and appearance.
+Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections and appearance.
 
 The `install.sh` convenience script is intentionally a first-install tool: it refuses to replace existing bundles. This avoids silently overwriting a working app.
 
