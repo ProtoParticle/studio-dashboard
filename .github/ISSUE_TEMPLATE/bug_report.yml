@@ -9,7 +9,7 @@ body:
     id: version
     attributes:
       label: Studio Dashboard version
-      placeholder: "0.19.3"
+      placeholder: "0.19.4"
     validations:
       required: true
   - type: input

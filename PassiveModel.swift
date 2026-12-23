@@ -4,6 +4,19 @@ import CoreServices
 import SQLite3
 import Darwin
 
+/// Modal previews remain centred; doubling the corner drag keeps the handle
+/// under the pointer while both edges move. Clamping respects smaller windows.
+enum PreviewSizing {
+    static func bounded(_ desired:CGSize,minimum:CGSize,in container:CGSize)->CGSize {
+        let maxWidth=max(1,container.width-26),maxHeight=max(1,container.height-26)
+        return CGSize(width:min(maxWidth,max(min(minimum.width,maxWidth),desired.width)),
+                      height:min(maxHeight,max(min(minimum.height,maxHeight),desired.height)))
+    }
+    static func resized(from start:CGSize,translation:CGSize,minimum:CGSize,in container:CGSize)->CGSize {
+        bounded(CGSize(width:start.width+translation.width*2,height:start.height+translation.height*2),minimum:minimum,in:container)
+    }
+}
+
 struct LocalFile: Identifiable, Equatable, Sendable {
     let url: URL
     let modified: Date

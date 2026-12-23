@@ -545,6 +545,83 @@ struct GalleryKeys: NSViewRepresentable {
     }
 }
 
+/// Track AppKit mouse events in window coordinates. SwiftUI may re-layout
+/// the corner as the modal grows, but the mouse sequence remains with this view.
+private struct PreviewResizeHandle:NSViewRepresentable {
+    let onStart:()->Void
+    let onDrag:(CGSize)->Void
+    let onEnd:()->Void
+    func makeNSView(context:Context)->Handle {Handle()}
+    func updateNSView(_ view:Handle,context:Context) {
+        view.onStart=onStart;view.onDrag=onDrag;view.onEnd=onEnd
+    }
+    final class Handle:NSView {
+        var onStart:()->Void={}
+        var onDrag:(CGSize)->Void={_ in}
+        var onEnd:()->Void={}
+        private var origin:NSPoint?
+        override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
+        // macOS 15+ provides the same diagonal frame-resize pointer used by
+        // native windows, including the owner's pointer size and colour settings.
+        private var resizeCursor:NSCursor {.frameResize(position:.bottomRight,directions:.all)}
+        override func resetCursorRects(){super.resetCursorRects();addCursorRect(bounds,cursor:resizeCursor)}
+        override func mouseDown(with event:NSEvent) {
+            origin=event.locationInWindow
+            onStart()
+        }
+        override func mouseDragged(with event:NSEvent){
+            guard let origin else{return}
+            let current=event.locationInWindow
+            onDrag(CGSize(width:current.x-origin.x,height:origin.y-current.y))
+        }
+        override func mouseUp(with event:NSEvent){origin=nil;onEnd()}
+    }
+}
+/// A shared, bounded bottom-right drag handle for all three preview kinds.
+private struct ResizablePreview<Content:View>:View {
+    let container:CGSize
+    let initial:CGSize
+    let minimum:CGSize
+    let palette:PassivePalette
+    let content:Content
+    @PassiveState private var preferred:CGSize?
+    @PassiveState private var dragStart:CGSize?
+    init(container:CGSize,initial:CGSize,minimum:CGSize,palette:PassivePalette,@ViewBuilder content:()->Content) {
+        self.container=container;self.initial=initial;self.minimum=minimum;self.palette=palette;self.content=content()
+    }
+    private var size:CGSize {PreviewSizing.bounded(preferred ?? initial,minimum:minimum,in:container)}
+    var body:some View {
+        content.frame(width:size.width,height:size.height)
+            .background(palette.paper)
+            .clipShape(RoundedRectangle(cornerRadius:16))
+            .shadow(radius:20)
+            .overlay(alignment:.bottomTrailing){
+                // A quiet corner grip rather than a faux button or resize icon.
+                // The system diagonal resize cursor appears over the whole grip.
+                Path { path in
+                    path.move(to:CGPoint(x:15,y:25));path.addLine(to:CGPoint(x:25,y:15))
+                    path.move(to:CGPoint(x:21,y:25));path.addLine(to:CGPoint(x:25,y:21))
+                }.stroke(palette.muted.opacity(0.58),style:StrokeStyle(lineWidth:1.2,lineCap:.round))
+                    .frame(width:28,height:28)
+                    .contentShape(Rectangle())
+                    .overlay {
+                        PreviewResizeHandle(onStart:{dragStart=size},onDrag:{translation in
+                            if let dragStart {preferred=PreviewSizing.resized(from:dragStart,translation:translation,minimum:minimum,in:container)}
+                        },onEnd:{dragStart=nil}).accessibilityHidden(true)
+                    }
+                    .accessibilityElement(children:.ignore)
+                    .accessibilityLabel("Resize preview")
+                    .accessibilityHint("Drag diagonally to change preview size")
+                    .accessibilityAdjustableAction{direction in
+                        let step:CGFloat=direction == .increment ? 80:-80
+                        preferred=PreviewSizing.bounded(CGSize(width:size.width+step,height:size.height+step),minimum:minimum,in:container)
+                    }
+                    .help("Drag to resize the preview")
+                    .padding(5)
+            }
+    }
+}
+
 struct PassiveHome: View {
     @ObservedObject var store:PassiveStore
     @Environment(\.colorScheme) private var scheme
@@ -660,38 +737,45 @@ struct PassiveHome: View {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
-                        ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery)
-                            .frame(width:min(850,geometry.size.width-26),height:min(850,geometry.size.height-26))
-                            .clipShape(RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                        ResizablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette){
+                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery)
+                        }
                     }
                 }
             } else if let project=previewProject, let requested=buildDetail {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
-                        VStack(alignment:.leading,spacing:14){
-                            HStack{
-                                Text("Build details").font(DashboardType.section)
-                                Spacer()
-                                if let openPreviewProject {Button("Open project",action:openPreviewProject)}
-                                Button("Done"){closePreview()}.keyboardShortcut(.cancelAction)
-                            }
-                            Divider()
-                            if let file=project.builds.first(where:{$0.id==requested.id}) {
-                                BuildCard(file:file,project:project,store:store,palette:palette)
-                                Text("Tested is your manual review marker for this specific local build, not an automated test result. Ordinary rebuilds are detected from bundle and key file metadata; it is not a content-integrity check.").font(DashboardType.caption).foregroundStyle(palette.muted)
-                            } else {
-                                Text("This build is no longer available.").foregroundStyle(palette.muted)
-                            }
-                        }.padding(20).frame(width:min(620,geometry.size.width-26))
-                            .background(palette.paper,in:RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                        ResizablePreview(container:geometry.size,initial:CGSize(width:620,height:390),minimum:CGSize(width:330,height:240),palette:palette){
+                            VStack(alignment:.leading,spacing:12){
+                                HStack{
+                                    Text("Build details").font(DashboardType.section)
+                                    Spacer(minLength:4)
+                                    if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
+                                    Button("Done"){closePreview()}.keyboardShortcut(.cancelAction)
+                                }
+                                Divider()
+                                ScrollView{
+                                    VStack(alignment:.leading,spacing:12){
+                                        if let file=project.builds.first(where:{$0.id==requested.id}) {
+                                            BuildCard(file:file,project:project,store:store,palette:palette)
+                                            Text("Tested is your manual review marker for this specific local build, not an automated test result. Ordinary rebuilds are detected from bundle and key file metadata; it is not a content-integrity check.").font(DashboardType.caption).foregroundStyle(palette.muted)
+                                        } else {
+                                            Text("This build is no longer available.").foregroundStyle(palette.muted)
+                                        }
+                                    }.frame(maxWidth:.infinity,alignment:.leading)
+                                }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                            }.padding(20).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+                        }
                     }
                 }
             } else if let project=previewProject, let session=gallery {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
+                        ResizablePreview(container:geometry.size,initial:CGSize(width:1100,height:850),minimum:CGSize(width:360,height:300),palette:palette){
                         VStack(spacing:10){
+                            ViewThatFits(in:.horizontal){
                             HStack{
                                 VStack(alignment:.leading,spacing:2) {
                                     Text(session.current.name).font(DashboardType.heading).lineLimit(1)
@@ -702,6 +786,18 @@ struct PassiveHome: View {
                                 Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}.help("Open in default app")
                                 Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
                                 Button("Done"){closePreview()}
+                            }
+                            VStack(alignment:.leading,spacing:3){
+                                Text(session.current.name).font(DashboardType.heading).lineLimit(1)
+                                Text(project.name+" · \(session.index+1) of \(session.items.count) previews").font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
+                                HStack(spacing:6){
+                                    if let openPreviewProject {Button("Open project",action:openPreviewProject)}
+                                    Spacer(minLength:2)
+                                    Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}
+                                    Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
+                                    Button("Done"){closePreview()}
+                                }.controlSize(.small)
+                            }
                             }
                             HStack(spacing:6) {
                                 Button{advanceGallery(-1)}label:{
@@ -716,9 +812,10 @@ struct PassiveHome: View {
                                     .accessibilityLabel("Next preview").help("Next preview (Right Arrow)")
                             }
                             Text("←  →  Browse previews   ·   Esc to close").font(DashboardType.caption).foregroundStyle(palette.muted)
-                        }.padding(16).frame(width:min(1100,geometry.size.width-26),height:min(850,geometry.size.height-26))
-                            .font(DashboardType.body).foregroundStyle(palette.text).background(palette.paper,in:RoundedRectangle(cornerRadius:16)).shadow(radius:20)
+                        }.padding(16).frame(maxWidth:.infinity,maxHeight:.infinity)
+                            .font(DashboardType.body).foregroundStyle(palette.text)
                             .background(GalleryKeys(onStep:{advanceGallery($0)},onClose:{closePreview()}).allowsHitTesting(false))
+                        }
                     }
                 }
             }
@@ -861,7 +958,7 @@ struct PassiveHome: View {
                                 if !hit.excerpt.isEmpty {Text(hit.excerpt).font(DashboardType.body).foregroundStyle(palette.muted).lineLimit(3)}
                             }.frame(maxWidth:.infinity,alignment:.leading)
                             Image(systemName:"chevron.right").foregroundStyle(palette.muted)
-                        }.passiveCard(palette)
+                        }.passiveCard(palette).contentShape(RoundedRectangle(cornerRadius:14))
                     }.buttonStyle(.plain).accessibilityLabel(hit.record.title+" in "+hit.record.projectName)
                 }
             }
@@ -890,50 +987,57 @@ struct PassiveHome: View {
         Button{store.toggleFavourite(id)}label:{
             Image(systemName:store.isFavourite(id) ? "star.fill":"star")
                 .foregroundStyle(store.isFavourite(id) ? Color.orange:palette.muted)
-                .frame(width:25,height:25)
+                .frame(width:25,height:25).contentShape(Rectangle())
         }.buttonStyle(.borderless).accessibilityLabel((store.isFavourite(id) ? "Remove favourite ":"Add favourite ")+name)
             .help(store.isFavourite(id) ? "Remove from favourites":"Add to favourites")
     }
+    private func changeBadge(_ count:Int?)->some View {
+        HStack(spacing:6){
+            Label(count.map{"\($0) new or changed"} ?? "New project",systemImage:"circle.fill")
+            Image(systemName:"chevron.right").font(.caption2.weight(.semibold))
+        }.font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)
+            .padding(.horizontal,9).padding(.vertical,5)
+            .background(palette.green.opacity(0.10),in:Capsule())
+            .contentShape(Capsule())
+    }
     func projectCard(_ p:LocalProject)->some View {
-        VStack(alignment:.leading,spacing:9){
-            HStack{
-                Button{goToProject(p)}label:{
-                    HStack{
-                        Image(systemName:"folder.fill").font(.title2).foregroundStyle(palette.green)
-                        Text(p.name).font(DashboardType.heading).lineLimit(2)
-                        Spacer(minLength:2)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel(p.name)
-                star(p.id,name:p.name)
+        let count=store.unread(p)
+        // The primary button includes every pixel of the padded card. Separate
+        // overlay buttons intercept only their own star/badge hit regions.
+        return Button{goToProject(p)}label:{
+            VStack(alignment:.leading,spacing:9){
+                HStack{
+                    Image(systemName:"folder.fill").font(.title2).foregroundStyle(palette.green)
+                    Text(p.name).font(DashboardType.heading).lineLimit(2)
+                    Spacer(minLength:2)
+                    Color.clear.frame(width:25,height:25).accessibilityHidden(true)
+                }
+                Text((try? AttributedString(markdown:p.summary,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(p.summary)).font(DashboardType.body).lineLimit(4).foregroundStyle(palette.muted).multilineTextAlignment(.leading)
+                Spacer(minLength:0)
+                HStack{Label("\(p.documents.count) docs",systemImage:"doc.text");Label("\(p.builds.count) builds",systemImage:"shippingbox");Spacer();Image(systemName:"chevron.right").foregroundStyle(palette.muted)}.font(DashboardType.caption)
+                if let date=p.modified{Text("Files updated "+date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted)}
+                if count != 0 {
+                    changeBadge(count).hidden().accessibilityHidden(true)
+                }
+            }.frame(maxWidth:.infinity,minHeight:162,alignment:.topLeading)
+                .passiveCard(palette).contentShape(RoundedRectangle(cornerRadius:14))
+        }.buttonStyle(.plain).accessibilityLabel("Open "+p.name)
+            .overlay(alignment:.topTrailing){
+                star(p.id,name:p.name).padding(14)
             }
-            Button{goToProject(p)}label:{
-                VStack(alignment:.leading,spacing:9){
-                    Text((try? AttributedString(markdown:p.summary,options:.init(interpretedSyntax:.inlineOnlyPreservingWhitespace))) ?? AttributedString(p.summary)).font(DashboardType.body).lineLimit(4).foregroundStyle(palette.muted).multilineTextAlignment(.leading)
-                    Spacer(minLength:0)
-                    HStack{Label("\(p.documents.count) docs",systemImage:"doc.text");Label("\(p.builds.count) builds",systemImage:"shippingbox");Spacer();Image(systemName:"chevron.right").foregroundStyle(palette.muted)}
-                        .font(DashboardType.caption)
-                    if let date=p.modified{Text("Files updated "+date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted)}
-                }.frame(maxWidth:.infinity,minHeight:92,alignment:.topLeading).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel("Open "+p.name)
-            if store.unread(p) != 0 {
-                Button{goToProject(p,showChanges:true)}label:{
-                    HStack(spacing:6){
-                        Label(store.unread(p).map{"\($0) new or changed"} ?? "New project",systemImage:"circle.fill")
-                        Image(systemName:"chevron.right").font(.caption2.weight(.semibold))
-                    }.font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)
-                        .padding(.horizontal,9).padding(.vertical,5)
-                        .background(palette.green.opacity(0.10),in:Capsule())
-                }.buttonStyle(.plain).help("Show changes in "+p.name)
+            .overlay(alignment:.bottomLeading){
+                if count != 0 {
+                    Button{goToProject(p,showChanges:true)}label:{changeBadge(count)}
+                        .buttonStyle(.plain).help("Show changes in "+p.name).padding(14)
+                }
             }
-        }.frame(maxWidth:.infinity,minHeight:162,alignment:.topLeading).passiveCard(palette)
     }
     func openEntry(_ entry:RecentFile) {
         guard let p=store.projects.first(where:{$0.id==entry.projectID}) else{return}
         openResult(project:p,kind:entry.kind,fileID:entry.file.id)
     }
     func entryRow(_ entry:RecentFile,allowUnpin:Bool=false,thumbnail:Bool=false)->some View {
-        HStack(spacing:10){
-            Button{openEntry(entry)}label:{
+        Button{openEntry(entry)}label:{
                 HStack(alignment:.top,spacing:12) {
                     if thumbnail && entry.kind == .media && ProjectScanner.imageExts.contains(entry.file.url.pathExtension.lowercased()),
                        let p=store.projects.first(where:{$0.id==entry.projectID}) {
@@ -952,10 +1056,10 @@ struct PassiveHome: View {
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Image(systemName:"chevron.right").foregroundStyle(palette.muted)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
-            if allowUnpin {star(entry.file.id,name:entry.file.name)}
-        }.passiveCard(palette)
+                    if allowUnpin {Color.clear.frame(width:25,height:25).accessibilityHidden(true)}
+                }.passiveCard(palette).contentShape(RoundedRectangle(cornerRadius:14))
+        }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
+            .overlay(alignment:.trailing){if allowUnpin {star(entry.file.id,name:entry.file.name).padding(14)}}
     }
     var recentView:some View {
         VStack(alignment:.leading,spacing:12){
@@ -1100,13 +1204,22 @@ struct PassiveHome: View {
                 Label("Project documents",systemImage:"doc.text").font(DashboardType.heading)
                 if p.documents.isEmpty{Text("No recognised project documents.").foregroundStyle(palette.muted)}
                 ForEach(p.documents){file in
-                    HStack{
-                        Button{document=file}label:{Label(file.prettyName,systemImage:file.name.uppercased()=="HISTORY.MD" ? "clock.arrow.circlepath":"doc.text")}.buttonStyle(.plain)
-                        star(file.id,name:file.name)
-                        Spacer()
-                        Text(file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)
-                        Button{NSWorkspace.shared.activateFileViewerSelecting([file.url])}label:{Image(systemName:"folder")}.buttonStyle(.borderless).help("Reveal in Finder")
-                    }.padding(.vertical,3)
+                    Button{document=file}label:{
+                        HStack{
+                            Label(file.prettyName,systemImage:file.name.uppercased()=="HISTORY.MD" ? "clock.arrow.circlepath":"doc.text")
+                            Spacer(minLength:4)
+                            Text(file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)
+                            Color.clear.frame(width:60,height:25).accessibilityHidden(true)
+                        }.padding(.vertical,3).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("Open "+file.prettyName)
+                        .overlay(alignment:.trailing){
+                            HStack(spacing:6){
+                                star(file.id,name:file.name)
+                                Button{NSWorkspace.shared.activateFileViewerSelecting([file.url])}label:{
+                                    Image(systemName:"folder").frame(width:25,height:25).contentShape(Rectangle())
+                                }.buttonStyle(.borderless).help("Reveal in Finder")
+                            }
+                        }
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
             VStack(alignment:.leading,spacing:10){
@@ -1127,7 +1240,7 @@ struct PassiveHome: View {
                             VStack(alignment:.leading,spacing:4){
                                 PassiveThumbnail(file:file,root:p.root,size:450).frame(height:95).background(palette.paper,in:RoundedRectangle(cornerRadius:8)).clipShape(RoundedRectangle(cornerRadius:8))
                                 Text(file.name).font(DashboardType.caption).lineLimit(1)
-                            }
+                            }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
                         }.buttonStyle(.plain).help(file.url.lastPathComponent)
                     }
                 }

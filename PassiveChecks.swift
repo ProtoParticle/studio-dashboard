@@ -11,6 +11,13 @@ enum PassiveChecks {
         func mkdir(_ u:URL)throws{try fm.createDirectory(at:u,withIntermediateDirectories:true)}
         func put(_ value:String,_ u:URL)throws{try Data(value.utf8).write(to:u)}
         func check(_ test:Bool,_ message:String)throws{if !test{throw Failure(description:message)}}
+        let previewMinimum=CGSize(width:360,height:300),previewContainer=CGSize(width:1200,height:900)
+        let initialPreview=PreviewSizing.bounded(CGSize(width:850,height:850),minimum:previewMinimum,in:previewContainer)
+        try check(initialPreview==CGSize(width:850,height:850),"default preview size preserved where it fits")
+        try check(PreviewSizing.resized(from:initialPreview,translation:CGSize(width:80,height:-100),minimum:previewMinimum,in:previewContainer)==CGSize(width:1010,height:650),"centred resize follows corner translation")
+        try check(PreviewSizing.resized(from:initialPreview,translation:CGSize(width:-1000,height:-1000),minimum:previewMinimum,in:previewContainer)==previewMinimum,"resize respects minimum")
+        try check(PreviewSizing.resized(from:initialPreview,translation:CGSize(width:1000,height:1000),minimum:previewMinimum,in:previewContainer)==CGSize(width:1174,height:874),"resize respects available window")
+        try check(PreviewSizing.bounded(CGSize(width:1100,height:850),minimum:previewMinimum,in:CGSize(width:260,height:210))==CGSize(width:234,height:184),"preview fits even below preferred minimum")
         try mkdir(alpha);try mkdir(empty);try mkdir(outside);try mkdir(root.appendingPathComponent(".hidden"))
         let status=alpha.appendingPathComponent("STATUS.md"), history=alpha.appendingPathComponent("HISTORY.md")
         try put("# Current\n\n## Next decision\n\nFirst task.",status)

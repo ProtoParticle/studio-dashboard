@@ -12,7 +12,7 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 - A live, automatically refreshed view of local files, with no agent reporting, model calls or manual refresh needed.
 - Read-only project summaries, Git status, Markdown previews, and clickable new/updated file badges with an expandable project changes list.
 - Search with optional history, in-document Find, match count and navigation.
-- Native image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
+- Full-tile click targets, resizable document/build/media previews with a native macOS resize cursor, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
 
 ## Screenshots
@@ -39,7 +39,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.3) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.4) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -84,7 +84,11 @@ The green changes badge counts recognised documents (except HISTORY.md), builds 
 
 The list uses the same local timestamps, file sizes and build metadata as the badge, not extra scans, file-content diffs or AI summaries. Marking changes as seen is separate from marking a build tested.
 
-The app itself has no automatic software updater; new versions are available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). See [upgrading](INSTALL.md#upgrading).
+### Navigate and resize previews
+
+Click anywhere inside a project card or file row to open it, including empty padding. Stars, change badges and explicit controls keep their own actions. File previews do not take you away from your current list. Drag the small diagonal grip at the preview's bottom-right corner to resize within the main window. Text reflows and scrolls, and images and video preserve their aspect ratios. The pointer uses macOS's built-in frame-resize cursor.
+
+The app itself has no automatic software updater; the current tested preview is available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). Superseded early public preview downloads were retired; their source versions remain available via the [Git tags](https://github.com/ProtoParticle/studio-dashboard/tags) and [changelog](CHANGELOG.md). See [upgrading](INSTALL.md#upgrading).
 
 ## Privacy
 
@@ -92,6 +96,6 @@ See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app prefer
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers and new/updated change lists. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers and new/updated change lists and preview sizing bounds. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.

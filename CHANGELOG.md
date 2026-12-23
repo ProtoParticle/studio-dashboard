@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.4 — full-tile clicks and resizable previews
+
+- Open projects and files by clicking their full card or row, including empty padding; independent favourites and change controls keep their own actions.
+- Resize document, media and build-detail previews using their bottom-right corner grip and the standard AppKit resize pointer.
+- Text wraps on resize, build details scroll if needed, and media scales to fit without distortion.
+- Added tests for preview sizing bounds and exercised actual pointer clicks and corner dragging in an isolated native fixture.
+- Consolidated rapid early public previews into the current release; older source tags and changelog remain.
+
 ## 0.19.3 — actionable change badges
 
 - Click a green new/changed badge to open the project's expanded changes panel.

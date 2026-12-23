@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.3-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.4-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -73,9 +73,13 @@ There is no manual refresh button and no agent integration. While Dashboard is o
 
 Click a green new/changed badge to open the project's expanded change list. Normal project navigation shows its compact list. Changes stay pending until you choose **Mark all as seen**; this does not mark a build tested. See [review new and updated files](README.md#review-new-and-updated-files).
 
+### Resizing previews
+
+Drag the bottom-right corner grip of any document, build or media popup. The system resize pointer appears over the grip. Preview contents adapt to the new size; document text reflows and media retains its aspect ratio. Use Done or Escape to return to the same list.
+
 ## Upgrading
 
-Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections, change acknowledgement snapshots and appearance.
+Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app locally if you want a binary rollback. The early superseded preview downloads were retired; their original source versions remain as Git tags. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections, change acknowledgement snapshots and appearance.
 
 The `install.sh` convenience script is intentionally a first-install tool: it refuses to replace existing bundles. This avoids silently overwriting a working app.
 
