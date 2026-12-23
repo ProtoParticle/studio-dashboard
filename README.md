@@ -10,7 +10,7 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 
 - Automatic discovery of local Codex project folders, manually added folders, and **project collections** anywhere on your Mac or mounted external drives.
 - A live, automatically refreshed view of local files, with no agent reporting, model calls or manual refresh needed.
-- Read-only project summaries, Git status, Markdown previews, and live file changes.
+- Read-only project summaries, Git status, Markdown previews, and clickable new/updated file badges with an expandable project changes list.
 - Search with optional history, in-document Find, match count and navigation.
 - Native image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
@@ -22,6 +22,8 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 | ![Builds awaiting manual review](docs/screenshots/02-review.png) | ![Recent files and preview thumbnails in light appearance](docs/screenshots/03-recent-activity.png) |
 
 [Project overview with documents, builds and media](docs/screenshots/04-project.png) · [Document Find with match navigation](docs/screenshots/05-document-find.png)
+
+![Expanded project changes panel showing new and updated files, with Mark all as seen](docs/screenshots/06-changes.png)
 
 ## Quick start
 
@@ -37,7 +39,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.2) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.3) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -76,6 +78,12 @@ Studio Dashboard reads your existing files, **not agent reports**. It updates au
 
 The latest refresh time is displayed at the bottom of the window. No agent needs to send messages or generate files specifically for Dashboard; no AI calls or token allowance are involved. The app is not a live agent-session tracker. Recent Activity shows saved file changes, and a build's tested marker is explicitly set by you.
 
+### Review new and updated files
+
+The green changes badge counts recognised documents (except HISTORY.md), builds and media that are new or have changed since your last acknowledgement. Click the badge to open the project with its change list expanded, or open the project normally to see up to three recent changes and expand the rest. Open files directly in their existing previews. The badge stays until you choose **Mark all as seen**, even across app launches. It disappears when there are no pending changes. Existing projects are initially baselined on first use; new projects are labelled separately.
+
+The list uses the same local timestamps, file sizes and build metadata as the badge, not extra scans, file-content diffs or AI summaries. Marking changes as seen is separate from marking a build tested.
+
 The app itself has no automatic software updater; new versions are available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). See [upgrading](INSTALL.md#upgrading).
 
 ## Privacy
@@ -84,6 +92,6 @@ See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app prefer
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation and review markers. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers and new/updated change lists. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.

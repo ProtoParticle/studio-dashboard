@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.19.3 — actionable change badges
+
+- Click a green new/changed badge to open the project's expanded changes panel.
+- Normal project entry shows up to three recent changes, with an option to expand the list.
+- New and updated labels, file type, modification time and direct file previews.
+- Changes remain until explicitly marked seen; acknowledgements persist across launches without marking builds tested.
+- Uses existing metadata, omits history changes and needs no extra scans or services.
+- Added regression checks for badge/list parity, classification, ordering, persistence, acknowledgement and later changes.
+
 ## 0.19.2 — project collections
 
 - Add multiple project collection folders, automatically discovering their immediate subfolders.

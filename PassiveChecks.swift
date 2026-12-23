@@ -132,7 +132,7 @@ enum PassiveChecks {
 
 
         reloaded.initializeVisits(initial)
-        try check(reloaded.changes(in:first)==0,"initialize existing projects without false unread badge")
+        try check(reloaded.changes(in:first)==0 && reloaded.changeList(in:first).isEmpty,"initialize existing projects without false unread badge")
         try check(reloaded.reviewQueue(entries).isEmpty,"tested build excluded from review queue")
         reloaded.save(defaults)
         try check(DashboardPreferences.load(defaults).changes(in:first)==0,"visit snapshot persists")
@@ -147,13 +147,32 @@ enum PassiveChecks {
         try put("new media",alpha.appendingPathComponent("Previews/Recent/extra.png"))
         let more=ProjectScanner.scan(root).first{$0.id==first.id}!
         try check(reloaded.changes(in:more)==2,"badge counts added media and rebuilt app")
+        let changes=reloaded.changeList(in:more)
+        try check(changes.count==reloaded.changes(in:more),"change list matches badge count")
+        try check(changes.first(where:{$0.entry.file.name=="extra.png"})?.kind == .new,"new media identified by path")
+        try check(changes.first(where:{$0.entry.file.name=="Main.app"})?.kind == .updated,"same-version rebuild identified as updated")
+        try check(zip(changes,changes.dropFirst()).allSatisfy{$0.entry.file.modified >= $1.entry.file.modified},"changed files newest first")
+        try check(reloaded.changeList(in:more)==changes,"reading list does not acknowledge changes")
+        reloaded.save(defaults)
+        try check(DashboardPreferences.load(defaults).changeList(in:more)==changes,"unacknowledged list survives relaunch")
+        try check(DashboardPreferences().changeList(in:more).count==ProjectVisit.current(more).count,"new project has all recognised files listed")
+
         try put("history changed only",history)
         let historyChanged=ProjectScanner.scan(root).first{$0.id==first.id}!
-        try check(reloaded.changes(in:historyChanged)==2,"historical archive updates do not inflate badge")
+        try check(reloaded.changes(in:historyChanged)==2 && reloaded.changeList(in:historyChanged)==changes,"historical archive updates do not inflate badge")
         try put("Historical evidence.",history)
         try fm.removeItem(at:alpha.appendingPathComponent("Previews/Recent/extra.png"))
+        let removed=ProjectScanner.scan(root).first{$0.id==first.id}!
+        try check(reloaded.changeList(in:removed).count==1,"missing files no longer appear as pending changes")
         reloaded.view(revisedProject)
-        try check(reloaded.changes(in:revisedProject)==0,"opening project clears current changes")
+        try check(reloaded.changes(in:revisedProject)==0 && reloaded.changeList(in:revisedProject).isEmpty,"mark all seen clears current changes")
+        try check(reloaded.state(revised) == .changed,"acknowledging changes does not mark a build tested")
+        try put("Updated status document.",status)
+        let changedDocument=ProjectScanner.scan(root).first{$0.id==first.id}!
+        try check(reloaded.changeList(in:changedDocument).count==1 && reloaded.changeList(in:changedDocument).first?.entry.file.name=="STATUS.md" && reloaded.changeList(in:changedDocument).first?.kind == .updated,"new modification after acknowledgement reappears")
+        reloaded.view(changedDocument)
+        reloaded.save(defaults)
+        try check(DashboardPreferences.load(defaults).changeList(in:changedDocument).isEmpty,"acknowledgement survives relaunch")
         try check(reloaded.changes(in:LocalProject(root:root.appendingPathComponent("future"),documents:[],builds:[],media:[],summary:"",git:nil))==nil,"new project not confused with viewed project")
 
         reloaded.mark(revised);try check(reloaded.state(revised) == .tested,"mark revised build")

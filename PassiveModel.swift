@@ -75,6 +75,16 @@ struct DashboardPreferences: Codable, Equatable {
         visits?[project.id]=ProjectVisit(date:date,files:ProjectVisit.current(project))
     }
     func changes(in project:LocalProject)->Int? {visits?[project.id]?.changes(in:project)}
+    /// The same saved fingerprints that drive the card badge; no additional disk reads.
+    func changeList(in project:LocalProject)->[ProjectFileChange] {
+        let baseline=visits?[project.id]?.files ?? [:]
+        let current=ProjectVisit.current(project)
+        return RecentFile.entries([project]).compactMap { entry in
+            let relative=String(entry.file.id.dropFirst(project.id.count+1))
+            guard let stamp=current[relative],baseline[relative] != stamp else{return nil}
+            return ProjectFileChange(entry:entry,kind:baseline[relative]==nil ? .new:.updated)
+        }
+    }
     func reviewQueue(_ recent:[RecentFile])->[RecentFile] {
         let candidates=recent.filter{$0.kind == .build && state($0.file) != .tested}
         return candidates.filter{state($0.file) == .changed}+candidates.filter{state($0.file) == .notMarked}
@@ -102,6 +112,14 @@ struct DashboardPreferences: Codable, Equatable {
 enum BuildReviewState:String {
     case notMarked="Not marked tested",tested="Marked tested",changed="Changed since test"
     var symbol:String {switch self {case .notMarked:return "circle.dashed";case .tested:return "checkmark.circle.fill";case .changed:return "exclamationmark.circle.fill"}}
+}
+enum ProjectChangeKind:String,Equatable,Sendable {
+    case new="New",updated="Updated"
+}
+struct ProjectFileChange:Identifiable,Equatable,Sendable {
+    let entry:RecentFile
+    let kind:ProjectChangeKind
+    var id:String {entry.id}
 }
 struct RecentFile:Identifiable,Equatable,Sendable {
     let projectID:String

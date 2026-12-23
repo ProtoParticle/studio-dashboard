@@ -80,8 +80,9 @@ extension View {
     func markTested(_ file:LocalFile){preferences.mark(file);preferences.save()}
     func clearTested(_ file:LocalFile){preferences.reviews.removeValue(forKey:file.id);preferences.save()}
     func reviewState(_ file:LocalFile)->BuildReviewState {preferences.state(file)}
-    func viewProject(_ project:LocalProject) {preferences.view(project);preferences.save()}
+    func markChangesSeen(_ project:LocalProject) {preferences.view(project);preferences.save()}
     func unread(_ project:LocalProject)->Int? {preferences.changes(in:project)}
+    func changeList(_ project:LocalProject)->[ProjectFileChange] {preferences.changeList(in:project)}
     var reviewQueue:[RecentFile] {preferences.reviewQueue(recent)}
 
     @Published var lastRefresh: Date?
@@ -553,7 +554,7 @@ struct PassiveHome: View {
     private enum HomeTab:String,CaseIterable {case projects="Projects",recent="Recent activity",favourites="Favourites",review="Review"}
     @PassiveState private var tab:HomeTab = .projects
     @PassiveState private var recentFilter="All"
-    @PassiveState private var changesAtEntry:Int? = nil
+    @PassiveState private var changesExpanded=false
     @PassiveState private var previewProjectID:String?
     @PassiveState private var previewQuery=""
     @PassiveState private var buildDetail:LocalFile?
@@ -572,10 +573,9 @@ struct PassiveHome: View {
         store.projects.first{$0.id==(previewProjectID ?? selected)}
     }
     private func closePreview() {document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery=""}
-    private func goToProject(_ project:LocalProject){
+    private func goToProject(_ project:LocalProject,showChanges:Bool=false){
         closePreview()
-        changesAtEntry=store.unread(project)
-        store.viewProject(project)
+        changesExpanded=showChanges
         selected=project.id
     }
     private var openPreviewProject:(()->Void)? {
@@ -913,11 +913,18 @@ struct PassiveHome: View {
                     HStack{Label("\(p.documents.count) docs",systemImage:"doc.text");Label("\(p.builds.count) builds",systemImage:"shippingbox");Spacer();Image(systemName:"chevron.right").foregroundStyle(palette.muted)}
                         .font(DashboardType.caption)
                     if let date=p.modified{Text("Files updated "+date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted)}
-                    if let count=store.unread(p) {
-                        if count>0 {Label("\(count) new or changed",systemImage:"circle.fill").font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)}
-                    } else {Label("New project",systemImage:"sparkle").font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)}
-                }.frame(maxWidth:.infinity,minHeight:116,alignment:.topLeading).contentShape(Rectangle())
+                }.frame(maxWidth:.infinity,minHeight:92,alignment:.topLeading).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Open "+p.name)
+            if store.unread(p) != 0 {
+                Button{goToProject(p,showChanges:true)}label:{
+                    HStack(spacing:6){
+                        Label(store.unread(p).map{"\($0) new or changed"} ?? "New project",systemImage:"circle.fill")
+                        Image(systemName:"chevron.right").font(.caption2.weight(.semibold))
+                    }.font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)
+                        .padding(.horizontal,9).padding(.vertical,5)
+                        .background(palette.green.opacity(0.10),in:Capsule())
+                }.buttonStyle(.plain).help("Show changes in "+p.name)
+            }
         }.frame(maxWidth:.infinity,minHeight:162,alignment:.topLeading).passiveCard(palette)
     }
     func openEntry(_ entry:RecentFile) {
@@ -1012,6 +1019,58 @@ struct PassiveHome: View {
             }
         }
     }
+    // One shared list: the card badge opens it expanded; a normal project visit
+    // shows a compact preview. Nothing is acknowledged just by navigation.
+    private func changesPanel(_ p:LocalProject)->some View {
+        let changes=store.changeList(p)
+        let added=changes.filter{$0.kind == .new}.count
+        let updated=changes.count-added
+        let displayed=changesExpanded ? changes:Array(changes.prefix(3))
+        return VStack(alignment:.leading,spacing:10){
+            HStack(alignment:.top){
+                VStack(alignment:.leading,spacing:4){
+                    Label(store.unread(p)==nil ? "New project":"Changes since last review",systemImage:"clock.arrow.circlepath")
+                        .font(DashboardType.heading).foregroundStyle(palette.green)
+                    Text("\(added) new · \(updated) updated").font(DashboardType.caption).foregroundStyle(palette.muted)
+                }
+                Spacer(minLength:4)
+                Button("Mark all as seen"){
+                    store.markChangesSeen(p);changesExpanded=false
+                }.controlSize(.small).help("Clear this project's new and updated file badges")
+            }
+            if changes.isEmpty {
+                Text("No recognised files yet.").font(DashboardType.caption).foregroundStyle(palette.muted)
+            }
+            LazyVStack(alignment:.leading,spacing:6){
+                ForEach(displayed){change in
+                    let entry=change.entry
+                    Button{openEntry(entry)}label:{
+                        HStack(alignment:.center,spacing:9){
+                            Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:20)
+                            VStack(alignment:.leading,spacing:2){
+                                Text(entry.file.name).font(DashboardType.subheading).lineLimit(2)
+                                Text(entry.kind.rawValue+" · "+entry.file.modified.formatted(date:.abbreviated,time:.shortened))
+                                    .font(DashboardType.caption).foregroundStyle(palette.muted)
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                            Text(change.kind.rawValue).font(DashboardType.caption.weight(.semibold))
+                                .foregroundStyle(change.kind == .new ? palette.green:palette.muted)
+                                .padding(.horizontal,7).padding(.vertical,3)
+                                .background(palette.green.opacity(0.09),in:Capsule())
+                            Image(systemName:"chevron.right").font(.caption).foregroundStyle(palette.muted)
+                        }.padding(.vertical,4).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(change.kind.rawValue+" "+entry.file.name)
+                }
+            }
+            if changes.count>3 {
+                Button{
+                    changesExpanded.toggle()
+                }label:{
+                    Label(changesExpanded ? "Show fewer":"Show all \(changes.count) changes",systemImage:changesExpanded ? "chevron.up":"chevron.down")
+                        .font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)
+                }.buttonStyle(.plain)
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+    }
     func detail(_ p:LocalProject)->some View {
         VStack(alignment:.leading,spacing:15){
             HStack{
@@ -1023,9 +1082,8 @@ struct PassiveHome: View {
                 star(p.id,name:p.name)
                 Button("Open folder"){NSWorkspace.shared.open(p.root)}
             }
-            if let count=changesAtEntry,count>0 {
-                Label("\(count) new or changed files since your last visit",systemImage:"clock.arrow.circlepath")
-                    .font(DashboardType.subheading).foregroundStyle(palette.green).frame(maxWidth:.infinity,alignment:.leading)
+            if store.unread(p) != 0 {
+                changesPanel(p)
             }
             if let git=p.git {
                 VStack(alignment:.leading,spacing:4){

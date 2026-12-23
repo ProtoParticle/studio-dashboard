@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.2-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.3-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -69,9 +69,13 @@ A matching checksum verifies that the download matches the published bytes, not 
 There is no manual refresh button and no agent integration. While Dashboard is open, filesystem events trigger a coalesced background refresh (about 350 ms); project membership is checked every 8 seconds; a periodic safety scan normally runs every 60 seconds (12 seconds if the default watcher cannot start). The footer shows when data last refreshed. See [how data stays up to date](README.md#how-data-stays-up-to-date) for details. These are local file refreshes, not automatic app downloads.
 - Add ordinary project files, not special agent reports. Read [project layout](README.md#what-files-are-displayed) for recognised document and artifact locations. The app can work with any local project: even an empty folder appears until recognised files are available.
 
+### Reviewing changes
+
+Click a green new/changed badge to open the project's expanded change list. Normal project navigation shows its compact list. Changes stay pending until you choose **Mark all as seen**; this does not mark a build tested. See [review new and updated files](README.md#review-new-and-updated-files).
+
 ## Upgrading
 
-Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections and appearance.
+Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app if you want a rollback. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections, change acknowledgement snapshots and appearance.
 
 The `install.sh` convenience script is intentionally a first-install tool: it refuses to replace existing bundles. This avoids silently overwriting a working app.
 
