@@ -8,7 +8,7 @@ Studio Dashboard is a native, read-only Mac app. It does not require a ChatGPT s
 | --- | --- |
 | Operating system | macOS 15 (Sequoia) or later is the compiled minimum. The current release was runtime-tested on Apple Silicon with macOS 27; older OS versions are not independently verified yet. |
 | Hardware | Apple Silicon (arm64) or Intel (x86_64). The preview ZIP contains both native slices; Intel has been compiled and signature-checked but not runtime-tested. |
-| Disk space | The app bundle is approximately 10 MB when extracted. Building from source needs additional space for the compiler/SDK and temporary Swift module cache. |
+| Disk space | The app bundle is approximately 11 MB when extracted. Large searched document collections can use disposable temporary SQLite storage while the app runs; space depends on indexed text. Building from source needs extra compiler/SDK space and a temporary Swift module cache. |
 | Build tools (source installation only) | A compatible macOS SDK and Swift compiler from Apple Command Line Tools or Xcode (Swift 6 or newer). The actual release was built with Xcode 27.3. A Git client is useful but not required if downloading source as a ZIP. |
 | Permissions | Ordinary access to the user's chosen project folders. macOS may prompt when projects are in privacy-protected locations. No Full Disk Access or administrator privileges are required by the app. |
 
@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.4-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.5-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -85,7 +85,7 @@ The `install.sh` convenience script is intentionally a first-install tool: it re
 
 ## Uninstalling
 
-Quit the app and move its app bundle to Trash. Your project files stay untouched. Local preferences may remain in macOS UserDefaults; uninstalling does not delete or edit your actual projects or Codex data.
+Quit the app and move its app bundle to Trash. Your project files stay untouched. SQLite temporary search storage is disposed of when the database closes. Local preferences may remain in macOS UserDefaults; uninstalling does not delete or edit your actual projects or Codex data.
 
 ## Troubleshooting
 

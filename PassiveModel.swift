@@ -446,9 +446,12 @@ enum ProjectScanner {
                 for name in ["previews","screenshots","clips","captures","deliverables"] {
                     if let folder=known[name]?.first { collect(folder,depth:2,forBuilds:false) }
                 }
-                let git=checkGit ? gitSummary(directory) : previous.first(where:{$0.id==directory.path})?.git
+                let old=previous.first(where:{$0.id==directory.path})
+                let git=checkGit ? gitSummary(directory) : old?.git
+                let status=docs.first{$0.name.uppercased()=="STATUS.MD"}
+                let summary=(old != nil && status==old?.status) ? old!.summary:snippet(status,under:directory)
                 return LocalProject(root:directory, documents:docs,builds:Array(Set(builds.map(\.id))).compactMap{ id in builds.first{$0.id==id} }.sorted(by:mostRecent),
-                    media:media.sorted(by:mostRecent).prefix(60).map{$0},summary:snippet(docs.first{$0.name.uppercased()=="STATUS.MD"},under:directory),git:git,registeredName:location.name)
+                    media:media.sorted(by:mostRecent).prefix(60).map{$0},summary:summary,git:git,registeredName:location.name)
             }
             .sorted {
                 let a=$0.modified ?? .distantPast,b=$1.modified ?? .distantPast
@@ -535,6 +538,16 @@ struct SearchRecord: Equatable, Sendable, Identifiable {
         normalizedHeader=LocalSearch.fold(project.name+" "+title+" "+relativePath)
         self.text=text;normalizedText=LocalSearch.fold(text)
     }
+    init(metadata r:SearchRecord) {
+        projectID=r.projectID;projectName=r.projectName;title=r.title;relativePath=r.relativePath
+        kind=r.kind;file=r.file;updated=r.updated;normalizedTitle=r.normalizedTitle;normalizedHeader=r.normalizedHeader
+        text="";normalizedText=""
+    }
+    func readText()->String {
+        guard kind == .document || kind == .history,let file else{return ""}
+        return ProjectScanner.read(file,under:URL(fileURLWithPath:projectID,isDirectory:true),limit:kind == .history ? 2_000_000:512_000) ?? ""
+    }
+
 }
 struct SearchHit:Identifiable,Equatable,Sendable {
     let record:SearchRecord
@@ -543,19 +556,21 @@ struct SearchHit:Identifiable,Equatable,Sendable {
     var id:String {record.id}
 }
 enum LocalSearch {
-    static func fold(_ s:String)->String {s.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:Locale(identifier:"en_US_POSIX"))}
+    static func fold(_ s:String)->String {s.folding(options:[.caseInsensitive,.diacriticInsensitive],locale:Locale(identifier:"en_US_POSIX")).precomposedStringWithCanonicalMapping}
+    static func contains(_ text:String,_ term:String)->Bool {
+        (text as NSString).range(of:term,options:.literal).location != NSNotFound
+    }
     static func words(_ s:String)->[String] {fold(s).split(whereSeparator:{$0.isWhitespace}).map(String.init)}
     static func excerpt(_ text:String, terms:[String])->String {
         guard !text.isEmpty else{return ""}
-        let lines=text.components(separatedBy:.newlines)
-        let candidate=lines.first{line in
+        var firstAny:String?,firstAll:String?
+        text.enumerateLines { line,stop in
+            if Task.isCancelled {stop=true;return}
             let normalized=fold(line)
-            return terms.allSatisfy{normalized.contains($0)}
-        } ?? lines.first{line in
-            let normalized=fold(line)
-            return terms.contains{normalized.contains($0)}
+            if terms.allSatisfy({contains(normalized,$0)}) {firstAll=line;stop=true}
+            else if firstAny==nil && terms.contains(where:{contains(normalized,$0)}) {firstAny=line}
         }
-        guard var line=candidate?.trimmingCharacters(in:.whitespaces),!line.isEmpty else{return ""}
+        guard var line=(firstAll ?? firstAny)?.trimmingCharacters(in:.whitespaces),!line.isEmpty else{return ""}
         // Center long excerpts near a found term.
         if line.count>220,let first=terms.first(where:{fold(line).contains($0)}),
            let range=line.range(of:first,options:[.caseInsensitive,.diacriticInsensitive]) {
@@ -605,69 +620,265 @@ enum DocumentFind {
         return results
     }
 }
+/// Search hits retain only metadata and a short excerpt, never document bodies.
+enum SearchRanking {
+    typealias Ranked=(record:SearchRecord,score:Int)
+    static func score(_ r:SearchRecord,terms:[String])->Int {
+        let whole=terms.joined(separator:" ")
+        let direct=terms.allSatisfy{LocalSearch.contains(r.normalizedTitle,$0)}
+        let header=terms.allSatisfy{LocalSearch.contains(r.normalizedHeader,$0)}
+        if r.kind == .project && r.normalizedTitle==whole {return 120}
+        if r.kind == .project && direct {return 110}
+        if direct {return r.normalizedTitle==whole ? 100:90}
+        if r.kind == .project {return 80}
+        if header {return 65}
+        return r.kind == .history ? 45:55
+    }
+    static func matches(_ r:SearchRecord,body:String,terms:[String])->Bool {
+        terms.allSatisfy{LocalSearch.contains(r.normalizedHeader,$0) || LocalSearch.contains(body,$0)}
+    }
+    static func finish(_ ranked:[Ranked],terms:[String],limit:Int,excerpt:(SearchRecord)->String)->[SearchHit] {
+        let ordered=ranked.sorted {
+            if $0.score != $1.score{return $0.score>$1.score}
+            if $0.record.updated != $1.record.updated{return $0.record.updated>$1.record.updated}
+            let titleOrder=$0.record.title.localizedCaseInsensitiveCompare($1.record.title)
+            if titleOrder != .orderedSame{return titleOrder == .orderedAscending}
+            return $0.record.id<$1.record.id
+        }
+        var hits=[SearchHit]()
+        for item in ordered.prefix(max(0,limit)) {
+            if Task.isCancelled{return []}
+            hits.append(SearchHit(record:SearchRecord(metadata:item.record),excerpt:excerpt(item.record),score:item.score))
+        }
+        return hits
+    }
+    static func metadata(_ projects:[LocalProject],includeHistory:Bool)->[SearchRecord] {
+        projects.flatMap { project in
+            [SearchRecord(project:project,title:project.name,kind:.project)] +
+            project.documents.compactMap { file in
+                let history=file.name.uppercased()=="HISTORY.MD"
+                return history && !includeHistory ? nil:SearchRecord(project:project,title:file.name,kind:history ? .history:.document,file:file)
+            } +
+            project.builds.map{SearchRecord(project:project,title:$0.name,kind:.build,file:$0)} +
+            project.media.map{SearchRecord(project:project,title:$0.name,kind:.media,file:$0)}
+        }
+    }
+}
 struct SearchSnapshot:Equatable,Sendable {
     var records:[SearchRecord]=[]
     func matches(_ query:String,includeHistory:Bool,limit:Int=100)->[SearchHit] {
         let terms=LocalSearch.words(query)
         guard !terms.isEmpty else{return []}
-        let whole=terms.joined(separator:" ")
-        var results=[SearchHit]()
+        var ranked=[SearchRanking.Ranked]()
         for r in records {
             if Task.isCancelled{return []}
             if r.kind == .history && !includeHistory {continue}
-            let direct=terms.allSatisfy{r.normalizedTitle.contains($0)}
-            let header=terms.allSatisfy{r.normalizedHeader.contains($0)}
-            guard terms.allSatisfy({r.normalizedHeader.contains($0) || r.normalizedText.contains($0)}) else{continue}
-            let score:Int
-            if r.kind == .project && r.normalizedTitle==whole {score=120}
-            else if r.kind == .project && direct {score=110}
-            else if direct {score=r.normalizedTitle==whole ? 100:90}
-            else if r.kind == .project {score=80}
-            else if header {score=65}
-            else {score=r.kind == .history ? 45:55}
-            results.append(SearchHit(record:r,excerpt:LocalSearch.excerpt(r.text,terms:terms),score:score))
+            guard SearchRanking.matches(r,body:r.normalizedText,terms:terms) else{continue}
+            ranked.append((r,SearchRanking.score(r,terms:terms)))
         }
-        return Array(results.sorted{
-            if $0.score != $1.score{return $0.score>$1.score}
-            if $0.record.updated != $1.record.updated{return $0.record.updated>$1.record.updated}
-            if $0.record.title != $1.record.title{return $0.record.title.localizedCaseInsensitiveCompare($1.record.title) == .orderedAscending}
-            return $0.id<$1.id
-        }.prefix(limit))
+        return SearchRanking.finish(ranked,terms:terms,limit:limit) {r in
+            terms.contains(where:{LocalSearch.contains(r.normalizedText,$0)}) ? LocalSearch.excerpt(r.text,terms:terms):""
+        }
     }
 }
-/// The cache is only in RAM. Metadata changes invalidate individual documents.
 struct MemorySearchIndex {
-    private struct Cached {let file:LocalFile;let content:String}
+    private struct Cached {let metadata:SearchRecord;let record:SearchRecord}
     private var cache=[String:Cached]()
     private(set) var readCount=0
-    mutating func refresh(_ projects:[LocalProject], includeHistory:Bool)->SearchSnapshot {
-        var records=[SearchRecord]()
-        let known=Set(projects.flatMap{ $0.documents.map(\.id) })
+    mutating func refresh(_ projects:[LocalProject],includeHistory:Bool)->SearchSnapshot {
+        refresh(SearchRanking.metadata(projects,includeHistory:includeHistory))
+    }
+    mutating func refresh(_ metadata:[SearchRecord])->SearchSnapshot {
+        let known=Set(metadata.map(\.id))
         cache=cache.filter{known.contains($0.key)}
-        for project in projects {
-            records.append(SearchRecord(project:project,title:project.name,kind:.project))
-            for file in project.documents {
-                let isHistory=file.name.uppercased()=="HISTORY.MD"
-                if isHistory && !includeHistory {continue}
-                let content:String
-                if let old=cache[file.id],old.file==file {content=old.content}
-                else {
-                    readCount+=1
-                    content=ProjectScanner.read(file,under:project.root,limit:isHistory ? 2_000_000:512_000) ?? ""
-                    cache[file.id]=Cached(file:file,content:content)
-                }
-                records.append(SearchRecord(project:project,title:file.name,kind:isHistory ? .history:.document,file:file,text:content))
-            }
-            for file in project.builds {records.append(SearchRecord(project:project,title:file.name,kind:.build,file:file))}
-            for file in project.media {records.append(SearchRecord(project:project,title:file.name,kind:.media,file:file))}
+        let records=metadata.map {r in
+            guard r.kind == .document || r.kind == .history else{return r}
+            if let old=cache[r.id],old.metadata==r {return old.record}
+            readCount+=1
+            let record=r.withText(r.readText())
+            cache[r.id]=Cached(metadata:r,record:record)
+            return record
         }
         return SearchSnapshot(records:records)
     }
 }
+private extension SearchRecord {
+    func withText(_ value:String)->SearchRecord {
+        SearchRecord(metadata:self,body:value)
+    }
+    init(metadata r:SearchRecord,body:String) {
+        projectID=r.projectID;projectName=r.projectName;title=r.title;relativePath=r.relativePath
+        kind=r.kind;file=r.file;updated=r.updated;normalizedTitle=r.normalizedTitle;normalizedHeader=r.normalizedHeader
+        text=body;normalizedText=LocalSearch.fold(body)
+    }
+}
+/// Native SQLite temporary database. SQLite owns/deletes the private temporary
+/// file, including on ordinary process exit; no persistent index or project writes.
+private final class TemporarySearchDatabase {
+    private let db:OpaquePointer
+    private let transient=unsafeBitCast(-1,to:sqlite3_destructor_type.self)
+    struct Failure:Error {}
+    init()throws {
+        var connection:OpaquePointer?
+        guard sqlite3_open_v2("",&connection,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_PRIVATECACHE,nil)==SQLITE_OK,let connection else {
+            if let connection {sqlite3_close(connection)}
+            throw Failure()
+        }
+        db=connection
+        do {
+            try exec("PRAGMA temp_store=FILE; PRAGMA cache_size=-8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; CREATE TABLE docs(id TEXT PRIMARY KEY, header TEXT NOT NULL, body TEXT NOT NULL, original TEXT NOT NULL)")
+        } catch {sqlite3_close(db);throw error}
+    }
+    deinit {sqlite3_close(db)}
+    private func exec(_ sql:String)throws {
+        guard sqlite3_exec(db,sql,nil,nil,nil)==SQLITE_OK else{throw Failure()}
+    }
+    private func statement(_ sql:String)throws->OpaquePointer {
+        var stmt:OpaquePointer?
+        guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil)==SQLITE_OK,let stmt else{throw Failure()}
+        return stmt
+    }
+    private func bind(_ text:String,_ stmt:OpaquePointer,_ index:Int32)throws {
+        guard text.withCString({sqlite3_bind_text(stmt,index,$0,Int32(text.utf8.count),transient)})==SQLITE_OK else{throw Failure()}
+    }
+    private func string(_ stmt:OpaquePointer,_ index:Int32)->String {
+        guard let ptr=sqlite3_column_text(stmt,index) else{return ""}
+        return String(decoding:UnsafeBufferPointer(start:ptr,count:Int(sqlite3_column_bytes(stmt,index))),as:UTF8.self)
+    }
+    func releaseMemory(){sqlite3_db_release_memory(db)}
+    func update(_ old:[String:SearchRecord],_ new:[String:SearchRecord])throws {
+        try exec("BEGIN")
+        do {
+            let delete=try statement("DELETE FROM docs WHERE id=?")
+            defer{sqlite3_finalize(delete)}
+            for id in old.keys where new[id]==nil {
+                try bind(id,delete,1)
+                guard sqlite3_step(delete)==SQLITE_DONE else{throw Failure()}
+                sqlite3_reset(delete)
+            }
+            let write=try statement("INSERT OR REPLACE INTO docs VALUES(?,?,?,?)")
+            defer{sqlite3_finalize(write)}
+            for (id,r) in new where old[id] != r {
+                try autoreleasepool {
+                    let body=r.readText()
+                    try bind(id,write,1);try bind(r.normalizedHeader,write,2);try bind(LocalSearch.fold(body),write,3);try bind(body,write,4)
+                    guard sqlite3_step(write)==SQLITE_DONE else{throw Failure()}
+                    sqlite3_reset(write);sqlite3_clear_bindings(write)
+                }
+            }
+            try exec("COMMIT")
+        } catch {try? exec("ROLLBACK");throw error}
+    }
+    func matches(_ metadata:[SearchRecord],terms:[String],includeHistory:Bool,limit:Int)throws->[SearchHit] {
+        // Exact literal substrings, not FTS word semantics or LIKE wildcards.
+        // Bound SQL size on unusually long queries and verify remaining terms.
+        let leading=Array(terms.prefix(48))
+        let sql="SELECT id"+(terms.count>leading.count ? ",body":"")+" FROM docs WHERE "+leading.map{_ in "(instr(header,?)>0 OR instr(body,?)>0)"}.joined(separator:" AND ")
+        let stmt=try statement(sql)
+        defer{sqlite3_finalize(stmt)}
+        for (i,t) in leading.enumerated(){try bind(t,stmt,Int32(i*2+1));try bind(t,stmt,Int32(i*2+2))}
+        let map=Dictionary(uniqueKeysWithValues:metadata.map{($0.id,$0)})
+        var ranked=[SearchRanking.Ranked]()
+        while true {
+            if Task.isCancelled{return []}
+            let result=sqlite3_step(stmt)
+            if result==SQLITE_DONE {break}
+            guard result==SQLITE_ROW else{throw Failure()}
+            guard let r=map[string(stmt,0)],includeHistory || r.kind != .history else{continue}
+            if terms.count>leading.count && !SearchRanking.matches(r,body:string(stmt,1),terms:terms){continue}
+            ranked.append((r,SearchRanking.score(r,terms:terms)))
+        }
+        let read=try statement("SELECT original FROM docs WHERE id=?")
+        defer{sqlite3_finalize(read)}
+        var failed=false
+        let hits=SearchRanking.finish(ranked,terms:terms,limit:limit){r in
+            if r.kind != .document && r.kind != .history {return ""}
+            do {
+                try bind(r.id,read,1)
+                defer{sqlite3_reset(read);sqlite3_clear_bindings(read)}
+                guard sqlite3_step(read)==SQLITE_ROW else{throw Failure()}
+                return autoreleasepool{LocalSearch.excerpt(string(read,0),terms:terms)}
+            } catch {failed=true;return ""}
+        }
+        if failed {throw Failure()}
+        return hits
+    }
+}
+/// Size refers to eligible source text, not process RSS. Hysteresis avoids
+/// switching repeatedly as a corpus grows/shrinks around the threshold.
+struct AdaptiveSearchIndex {
+    enum Mode:String {case memory,disk,streaming}
+    private(set) var mode:Mode = .memory
+    private(set) var revision=0
+    private var metadata=[SearchRecord]()
+    private var memory=MemorySearchIndex()
+    private var snapshot=SearchSnapshot()
+    private var disk:TemporarySearchDatabase?
+    private let high:Int,low:Int
+    private let allowDisk:Bool
+    init(high:Int=32*1024*1024,low:Int=24*1024*1024,allowDisk:Bool=true){
+        self.high=high;self.low=low;self.allowDisk=allowDisk
+    }
+    mutating func refresh(_ projects:[LocalProject],includeHistory:Bool,pressure:Bool=false)->Int {
+        let next=SearchRanking.metadata(projects,includeHistory:includeHistory)
+        let bytes=next.reduce(0){sum,r in
+            guard r.kind == .document || r.kind == .history,let file=r.file,file.bytes <= (r.kind == .history ? 2_000_000:512_000) else{return sum}
+            return sum+max(0,file.bytes)
+        }
+        let wantsDisk=pressure || bytes >= (mode == .memory ? high:low)
+        if next==metadata && (wantsDisk == (mode != .memory)) {
+            if pressure {disk?.releaseMemory()}
+            return revision
+        }
+        let previous=metadata
+        metadata=next;revision+=1
+        if wantsDisk {
+            // Drop both references before building the disk index.
+            memory=MemorySearchIndex();snapshot=SearchSnapshot()
+            do {
+                guard allowDisk else{throw TemporarySearchDatabase.Failure()}
+                let old=disk == nil ? [:]:Dictionary(uniqueKeysWithValues:previous.map{($0.id,$0)})
+                if disk==nil {disk=try TemporarySearchDatabase()}
+                try disk!.update(old,Dictionary(uniqueKeysWithValues:next.map{($0.id,$0)}))
+                mode = .disk
+                if pressure {disk?.releaseMemory()}
+            } catch {disk=nil;mode = .streaming}
+        } else {
+            disk=nil;mode = .memory;snapshot=memory.refresh(next)
+        }
+        return revision
+    }
+    mutating func matches(_ query:String,includeHistory:Bool,limit:Int=100)->[SearchHit] {
+        let terms=LocalSearch.words(query)
+        guard !terms.isEmpty else{return []}
+        if mode == .memory {return snapshot.matches(query,includeHistory:includeHistory,limit:limit)}
+        if let disk {
+            do {return try disk.matches(metadata,terms:terms,includeHistory:includeHistory,limit:limit)}
+            catch {self.disk=nil;mode = .streaming}
+        }
+        // Low-memory fallback: read one recognised document at a time, never
+        // silently discard results or allocate the entire corpus after disk failure.
+        var ranked=[SearchRanking.Ranked]()
+        for r in metadata {
+            if Task.isCancelled{return []}
+            if r.kind == .history && !includeHistory {continue}
+            let matched=autoreleasepool{SearchRanking.matches(r,body:LocalSearch.fold(r.readText()),terms:terms)}
+            if matched {ranked.append((r,SearchRanking.score(r,terms:terms)))}
+        }
+        return SearchRanking.finish(ranked,terms:terms,limit:limit){r in
+            autoreleasepool{LocalSearch.excerpt(r.readText(),terms:terms)}
+        }
+    }
+}
 actor SearchIndexService {
-    private var index=MemorySearchIndex()
-    func refresh(_ projects:[LocalProject], includeHistory:Bool)->SearchSnapshot {
-        index.refresh(projects,includeHistory:includeHistory)
+    private var index=AdaptiveSearchIndex()
+    func refresh(_ projects:[LocalProject],includeHistory:Bool,pressure:Bool)->Int? {
+        guard !Task.isCancelled else{return nil}
+        return index.refresh(projects,includeHistory:includeHistory,pressure:pressure)
+    }
+    func matches(_ query:String,includeHistory:Bool)->[SearchHit] {
+        guard !Task.isCancelled else{return []}
+        return index.matches(query,includeHistory:includeHistory)
     }
 }
 

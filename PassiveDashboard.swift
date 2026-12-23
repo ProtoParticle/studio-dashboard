@@ -108,20 +108,47 @@ extension View {
             self.refresh(git:Date().timeIntervalSince(self.lastGitRefresh)>=10)
         }
     }
-    @Published var searchIndex=SearchSnapshot()
     @Published var indexVersion=0
     @Published var indexing=false
     @Published var includeHistory=false
     private let indexService=SearchIndexService()
     private var indexGeneration=0
+    private var searchPrepared=false
+    private var indexTask:Task<Void,Never>?
+    private var pressured=false
+    private var memoryPressure:DispatchSourceMemoryPressure?
+    private func startMemoryPressure() {
+        guard memoryPressure==nil else{return}
+        let source=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:.main)
+        source.setEventHandler{[weak self,weak source] in
+            guard let event=source?.data else{return}
+            Task{@MainActor in
+                guard let self else{return}
+                if event.contains(.warning) || event.contains(.critical) {
+                    await ThumbnailLoader.grid.purge()
+                    await ThumbnailLoader.gallery.purge()
+                    if !self.pressured {self.pressured=true;self.rebuildIndex()}
+                } else if event.contains(.normal) {self.pressured=false}
+            }
+        }
+        memoryPressure=source;source.resume()
+    }
+    func searchMatches(_ query:String,history:Bool)async->[SearchHit] {
+        if !searchPrepared {searchPrepared=true;rebuildIndex()}
+        if indexing {await indexTask?.value}
+        guard !Task.isCancelled else{return []}
+        return await indexService.matches(query,includeHistory:history)
+    }
     func rebuildIndex() {
+        guard searchPrepared else{return}
         indexGeneration+=1
-        let generation=indexGeneration, projects=projects, history=includeHistory
+        let generation=indexGeneration, projects=projects, history=includeHistory, pressure=pressured
         indexing=true
-        Task {
-            let updated=await indexService.refresh(projects,includeHistory:history)
-            guard indexGeneration==generation else{return}
-            if updated != searchIndex {searchIndex=updated;indexVersion+=1}
+        indexTask?.cancel()
+        indexTask=Task {
+            let updated=await indexService.refresh(projects,includeHistory:history,pressure:pressure)
+            guard !Task.isCancelled,indexGeneration==generation else{return}
+            if let updated {indexVersion=updated}
             indexing=false
         }
     }
@@ -220,7 +247,7 @@ extension View {
     }
     func start() {
         guard timer==nil else {return}
-        startAppearanceObservation()
+        startAppearanceObservation();startMemoryPressure()
         let watcher=ProjectChangeWatcher(root:root){[weak self] in Task{@MainActor in self?.changedOnDisk()}}
         let watching=watcher.start()
         self.watcher=watcher
@@ -234,6 +261,7 @@ extension View {
         refresh(git:true)
     }
     func stop() {
+        memoryPressure?.cancel();memoryPressure=nil;pressured=false
         stopAppearanceObservation();timer?.invalidate();timer=nil;discoveryTimer?.invalidate();discoveryTimer=nil
         watcher?.stop();watcher=nil;externalWatchers.values.forEach{$0.stop()};externalWatchers.removeAll()
         queuedEvent?.cancel();queuedEvent=nil;refreshPending=false
@@ -382,6 +410,7 @@ struct ProjectDocument: View {
             guard !Task.isCancelled,findInput==request else{return}
             matches=result;currentMatch=0;appliedFindQuery=request.query;finding=false;findRevision+=1
         }
+        .onDisappear{lines=nil;matches=[];appliedFindQuery="";loading=true}
         .environment(\.openURL,OpenURLAction{ url in
             // Local links are explicit user clicks; only reveal files inside the project.
             if let scheme=url.scheme, scheme == "https" || scheme == "http" { return .systemAction }
@@ -400,6 +429,7 @@ actor ThumbnailLoader {
     static let gallery=ThumbnailLoader(budget:64*1024*1024)
     private let cache=NSCache<NSString,CGImage>()
     init(budget:Int){cache.totalCostLimit=budget;cache.countLimit=120}
+    func purge(){cache.removeAllObjects()}
     func image(_ file:LocalFile,root:URL,size:Int)->CGImage? {
         guard !Task.isCancelled, ProjectScanner.imageExts.contains(file.url.pathExtension.lowercased()),ProjectScanner.safe(file.url,under:root) else{return nil}
         let key="\(file.id)|\(file.modified.timeIntervalSinceReferenceDate)|\(file.bytes)|\(size)" as NSString
@@ -426,7 +456,7 @@ struct PassiveThumbnail: View {
             let loader=size>500 ? ThumbnailLoader.gallery : ThumbnailLoader.grid
             guard let cg=await loader.image(file,root:root,size:size),!Task.isCancelled else{return}
             image=NSImage(cgImage:cg,size:.zero)
-        }
+        }.onDisappear{image=nil}
     }
 }
 struct NativePlayer: NSViewRepresentable {
@@ -649,7 +679,10 @@ struct PassiveHome: View {
     private var previewProject:LocalProject? {
         store.projects.first{$0.id==(previewProjectID ?? selected)}
     }
-    private func closePreview() {document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery=""}
+    private func closePreview() {
+        if gallery != nil {Task{await ThumbnailLoader.gallery.purge()}}
+        document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery=""
+    }
     private func goToProject(_ project:LocalProject,showChanges:Bool=false){
         closePreview()
         changesExpanded=showChanges
@@ -679,7 +712,7 @@ struct PassiveHome: View {
                 header
                 Divider()
                 if let project {
-                    ScrollView { detail(project).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)}
+                    ScrollView { detail(project).id(project.id).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)}
                 } else {
                     ScrollView {
                         VStack(alignment:.leading,spacing:14) {
@@ -717,9 +750,11 @@ struct PassiveHome: View {
             .disabled(document != nil || gallery != nil || buildDetail != nil)
         }.frame(minWidth:420,minHeight:420).font(DashboardType.body).defaultFocus($searchFocused,true)
         .task(id:input) {
-            let request=input,snapshot=store.searchIndex
+            let request=input
             if !searching {hits=[];lastQuery="";return}
-            let results=await Task.detached(priority:.userInitiated){snapshot.matches(request.query,includeHistory:request.history)}.value
+            try? await Task.sleep(for:.milliseconds(120))
+            guard !Task.isCancelled else{return}
+            let results=await store.searchMatches(request.query,history:request.history)
             if !Task.isCancelled && input==request {hits=results;lastQuery=request.query}
         }
         .onAppear{
@@ -728,6 +763,11 @@ struct PassiveHome: View {
                 if selected==nil {searchFocused=true}
             }
         }.onDisappear{if autoRefresh{store.stop()}}
+        .onChange(of:selected){old,new in
+            if old != nil && old != new {
+                Task{await ThumbnailLoader.grid.purge();await ThumbnailLoader.gallery.purge()}
+            }
+        }
         .onChange(of:store.projects){_,new in
             if let selected, !new.contains(where:{$0.id==selected}) {self.selected=nil;closePreview()}
             if let previewProjectID,!new.contains(where:{$0.id==previewProjectID}) {closePreview()}
@@ -846,7 +886,7 @@ struct PassiveHome: View {
                     }.frame(width:sideWidth,alignment:.leading)
                     TimelineView(.everyMinute){ ctx in
                         VStack(alignment:.center,spacing:2){
-                            Text(ctx.date.formatted(.dateTime.hour().minute())).font(.system(size:palette.dark ? 17:19,weight:palette.dark ? .semibold:.bold,design:.monospaced)).monospacedDigit().foregroundStyle(palette.color(palette.dark ? 0xeeb45c:0x673707))
+                            Text(ctx.date.formatted(.dateTime.hour().minute())).font(.system(size:palette.dark ? 17:19,weight:palette.dark ? .semibold:.bold,design:.monospaced)).monospacedDigit().foregroundStyle(palette.color(palette.dark ? 0xeeb45c:0x000000))
                             Text(ctx.date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).year())).font(DashboardType.small).foregroundStyle(palette.color(palette.dark ? 0xb6a38d:0x786951)).lineLimit(1).minimumScaleFactor(0.8)
                         }.accessibilityLabel("Local date and time "+ctx.date.formatted(date:.complete,time:.shortened))
                     }.frame(width:clockWidth)
@@ -1176,7 +1216,7 @@ struct PassiveHome: View {
         }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
     }
     func detail(_ p:LocalProject)->some View {
-        VStack(alignment:.leading,spacing:15){
+        LazyVStack(alignment:.leading,spacing:15){
             HStack{
                 VStack(alignment:.leading,spacing:4){
                     Text(p.name).font(DashboardType.title)

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.5 — on-demand loading and adaptive search
+
+- Defer indexing until first search; reuse unchanged normalized records and build excerpts only for the displayed results.
+- Use private temporary native SQLite for large text collections or macOS memory pressure; 32/24 MiB hysteresis and per-document streaming fallback.
+- Lazily load project details and media; release view data and clear decoded caches on navigation or memory pressure.
+- Black clock in Light appearance; warm amber unchanged in Dark appearance.
+- Verify literal substring and Unicode matching, ranking, history, incremental edits/removal, threshold transitions and simulated disk failure across search modes.
+
 ## 0.19.4 — full-tile clicks and resizable previews
 
 - Open projects and files by clicking their full card or row, including empty padding; independent favourites and change controls keep their own actions.

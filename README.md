@@ -11,7 +11,7 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 - Automatic discovery of local Codex project folders, manually added folders, and **project collections** anywhere on your Mac or mounted external drives.
 - A live, automatically refreshed view of local files, with no agent reporting, model calls or manual refresh needed.
 - Read-only project summaries, Git status, Markdown previews, and clickable new/updated file badges with an expandable project changes list.
-- Search with optional history, in-document Find, match count and navigation.
+- Adaptive, on-demand search with optional history, in-document Find, match counts and navigation. Small collections stay in memory; large collections switch to a temporary local disk index.
 - Full-tile click targets, resizable document/build/media previews with a native macOS resize cursor, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
 
@@ -39,7 +39,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.4) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.5) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -70,13 +70,20 @@ The dashboard deliberately avoids recursively indexing arbitrary source files, e
 
 Studio Dashboard reads your existing files, **not agent reports**. It updates automatically while its window is open:
 
-1. **On launch** — discovers project directories, reads recognised file metadata and summaries, checks local Git status, and builds its in-memory search index off the interface thread.
+1. **On launch** — discovers project directories, reads recognised file metadata and summaries, checks local Git status, and displays lightweight project tiles. Unchanged status summaries are reused. No document search index is built until you search.
 2. **Live file updates** — uses macOS filesystem events (FSEvents) to watch the default collection, your selected collections and individual project folders. Relevant changes are coalesced for about 350 ms before refreshing in the background, avoiding a burst of repeated scans.
 3. **New or disconnected projects** — a lightweight membership check runs approximately every 8 seconds. It checks the registered and selected directories, and only triggers a project refresh when membership changes.
 4. **Safety refresh** — a full background scan normally runs every 60 seconds, or every 12 seconds if the default filesystem watcher cannot start. This catches events the watcher may have missed. Git information is refreshed periodically as part of these checks.
-5. **Search and previews** — the search index updates in memory when the underlying project data changes. Larger media previews and thumbnails load on demand using bounded memory caches, without blocking project navigation.
+5. **Search and previews** — the search index is built on demand off the interface thread, then updates only changed files. Project details, full documents and larger media previews and thumbnails load on demand, without blocking project navigation.
 
 The latest refresh time is displayed at the bottom of the window. No agent needs to send messages or generate files specifically for Dashboard; no AI calls or token allowance are involved. The app is not a live agent-session tracker. Recent Activity shows saved file changes, and a build's tested marker is explicitly set by you.
+
+### Memory use and search
+
+- Project tiles and Recent Activity retain lightweight file metadata and short status summaries, not full documents or decoded galleries. Thumbnails are loaded for visible rows and their view data is released when they disappear. The shared image caches use 48 MiB (grid) and 64 MiB (gallery) target budgets; these are cache targets, not hard limits on total app memory. Gallery cache entries are cleared when the gallery closes, both image caches when leaving a project or receiving macOS memory pressure. Thumbnails are decoded from their original files, never written to a disk thumbnail cache.
+- The first search builds an index; unchanged records are reused and disabled history is excluded. Searches rank matching files before generating excerpts for the displayed results, which retain only metadata and short excerpts.
+- At 32 MiB of eligible searchable source text (not total app RAM), or when macOS signals memory pressure, the search index switches to a private temporary SQLite database with an approximately 8 MiB page-cache target. It can return to RAM on a later index refresh below 24 MiB when pressure is normal. The gap prevents repeated switching; files are updated incrementally. If disk indexing fails, search streams recognised documents one at a time.
+- SQLite manages the temporary database and removes it when closed; there is no persistent search-index database, dependency install, remote processing or project modification. Very large first searches can take longer while indexing. Actual memory and timings vary with content and hardware.
 
 ### Review new and updated files
 
@@ -92,10 +99,10 @@ The app itself has no automatic software updater; the current tested preview is 
 
 ## Privacy
 
-See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app preferences are persisted. Project files are not modified.
+See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app preferences are persisted; large search indexes use disposable temporary local storage. Project files are not modified.
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers and new/updated change lists and preview sizing bounds. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing bounds, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.
