@@ -11,6 +11,7 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 - Automatic discovery of local Codex project folders, manually added folders, and **project collections** anywhere on your Mac or mounted external drives.
 - A live, automatically refreshed view of local files, with no agent reporting, model calls or manual refresh needed.
 - Read-only project summaries, Git status, Markdown previews, and clickable new/updated file badges with an expandable project changes list.
+- On-demand Git document comparisons with added and removed lines, counts, context, and previous/next change navigation.
 - Adaptive, on-demand search with optional history, in-document Find, match counts and navigation. Small collections stay in memory; large collections switch to a temporary local disk index.
 - Full-tile click targets, resizable document/build/media previews with a native macOS resize cursor, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
@@ -24,6 +25,8 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 [Project overview with documents, builds and media](docs/screenshots/04-project.png) · [Document Find with match navigation](docs/screenshots/05-document-find.png)
 
 ![Expanded project changes panel showing new and updated files, with Mark all as seen](docs/screenshots/06-changes.png)
+
+![Git comparison of a fictional document with colour-coded additions, removals and change navigation](docs/screenshots/07-git-diff.png)
 
 ## Quick start
 
@@ -39,7 +42,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.5) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.6) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -89,7 +92,13 @@ The latest refresh time is displayed at the bottom of the window. No agent needs
 
 The green changes badge counts recognised documents (except HISTORY.md), builds and media that are new or have changed since your last acknowledgement. Click the badge to open the project with its change list expanded, or open the project normally to see up to three recent changes and expand the rest. Open files directly in their existing previews. The badge stays until you choose **Mark all as seen**, even across app launches. It disappears when there are no pending changes. Existing projects are initially baselined on first use; new projects are labelled separately.
 
-The list uses the same local timestamps, file sizes and build metadata as the badge, not extra scans, file-content diffs or AI summaries. Marking changes as seen is separate from marking a build tested.
+The list uses the same local timestamps, file sizes and build metadata as the badge, not a saved document-content snapshot or AI summaries. Marking changes as seen is separate from marking a build tested.
+
+### Inspect document changes
+
+Open an updated document from the changes list to see its local Git comparison. The default compares the working file (including staged and unstaged edits) with HEAD; when the file matches HEAD, the viewer automatically falls back to the latest commit affecting that path compared with its first parent. Use **Show document** to return to the normal reader, or **Show changes** from a regular document preview. Added lines are green, removed lines red; counts and the previous/next section buttons make long comparisons easier to navigate.
+
+This is a Git comparison, not an exact diff from the last acknowledgement. New documents open normally; untracked files, unavailable history, non-text files and oversized diffs show an explanatory state rather than an invented comparison. A renamed path may appear as an addition. Git processing happens only on request or Refresh; no background history scan, staging, commits, external diffs, hooks or network access. The optional system Git executable must be available.
 
 ### Navigate and resize previews
 

@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.5-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.6-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -95,3 +95,7 @@ Quit the app and move its app bundle to Trash. Your project files stay untouched
 - **Cannot access a selected folder:** macOS may need permission for the ordinary folder you chose; use a folder you can access. Do not broaden access to unrelated files.
 - **Binary blocked by macOS:** build locally with the source instructions. Do not disable macOS security protections.
 - **Build fails:** report the macOS version, Intel/Apple Silicon, Swift version (`swiftc --version`), and relevant error text with personal paths or tokens removed. Never include registry databases, chat logs, real project documents or secrets.
+
+### Git document comparisons
+
+The optional comparison view requires the system Git executable and a local Git repository with tracked text documents. No remote or account is required. If a document is untracked or history is unavailable, use Show document to read it normally. The app does not initialise repositories, modify the index, or retrieve missing history.

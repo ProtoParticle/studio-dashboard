@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.6 — on-demand document changes
+
+- Open updated tracked documents directly in a Git comparison; clean working files fall back to the latest relevant committed change.
+- Toggle between document reading and changes, compare working content against HEAD or the latest commit against its first parent.
+- Added line totals, previous/next change sections, clear unavailable states, separate marker gutter and full-width coloured bands with rounded outer corners.
+- Read bounded local Git objects without modifying the index, invoking project diff drivers, or fetching history.
+- Added isolated Git fixtures covering working, committed, clean, renamed, untracked, missing, unsupported and driver/lock safety cases.
+
 ## 0.19.5 — on-demand loading and adaptive search
 
 - Defer indexing until first search; reuse unchanged normalized records and build excerpts only for the displayed results.

@@ -133,6 +133,7 @@ struct ProjectFileChange:Identifiable,Equatable,Sendable {
     let entry:RecentFile
     let kind:ProjectChangeKind
     var id:String {entry.id}
+    var opensGitChanges:Bool {kind == .updated && (entry.kind == .document || entry.kind == .history)}
 }
 struct RecentFile:Identifiable,Equatable,Sendable {
     let projectID:String

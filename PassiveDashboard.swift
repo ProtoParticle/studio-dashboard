@@ -285,10 +285,24 @@ struct ProjectDocument: View {
     @PassiveState private var documentRevision=0
     @PassiveState private var findRevision=0
     @FocusState private var findFocused:Bool
+    @PassiveState private var showingChanges:Bool
+    @PassiveState private var hasOpenedDocument:Bool
+    @PassiveState private var automaticHistory:Bool
+    let changeEntry:Bool
+    @PassiveState private var selectedHunk:Int? = nil
+    @PassiveState private var diffOutline:LocalGitChanges.Outline? = nil
+    @PassiveState private var gitChanges:LocalGitChanges.Result? = nil
+    @PassiveState private var changeRefresh=0
+    @PassiveState private var gitBasis=LocalGitChanges.Basis.working
+    private struct DocumentLoad:Equatable {let file:LocalFile;let needed:Bool}
     private struct FindInput:Equatable {let query:String;let revision:Int}
     private var findInput:FindInput {FindInput(query:findQuery,revision:documentRevision)}
-    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String=""){
+    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false){
         self.file=file;self.project=project;self.palette=palette;self.done=done;self.openProject=openProject
+        self.changeEntry=changeEntry
+        _showingChanges=PassiveState(wrappedValue:changeEntry)
+        _hasOpenedDocument=PassiveState(wrappedValue:!changeEntry)
+        _automaticHistory=PassiveState(wrappedValue:changeEntry)
         _findQuery=PassiveState(wrappedValue:query)
     }
     private var isFinding:Bool {!LocalSearch.words(appliedFindQuery).isEmpty}
@@ -343,6 +357,117 @@ struct ProjectDocument: View {
         Button("Reveal in Finder"){NSWorkspace.shared.activateFileViewerSelecting([file.url])}
         Button("Done",action:done).keyboardShortcut(.cancelAction)
     }
+    private var changesPane:some View {
+        VStack(alignment:.leading,spacing:10) {
+            HStack(spacing:8) {
+                VStack(alignment:.leading,spacing:2) {
+                    Text(gitBasis == .working ? "Working file vs. HEAD" : "Latest commit vs. its first parent").font(DashboardType.subheading)
+                    Text(gitBasis == .working ? "Includes staged and unstaged edits." : "Latest commit affecting this path. Renamed paths appear as additions.")
+                        .font(DashboardType.caption).foregroundStyle(palette.muted)
+                    if case .committed(let id,_) = gitChanges { Text("Commit " + id).font(DashboardType.caption.monospacedDigit()).foregroundStyle(palette.muted) }
+                }
+                Spacer(minLength:4)
+                Button("Refresh") {resetChanges();changeRefresh+=1}.help("Reread working file and HEAD").disabled(gitChanges==nil)
+            }
+            Button(gitBasis == .working ? "Show latest committed change" : "Show working-file changes") {
+                gitBasis = gitBasis == .working ? .latestCommit : .working
+                automaticHistory=false;resetChanges();changeRefresh+=1
+            }
+            if changeEntry {
+                Text("Git comparison, not a snapshot from your last review.")
+                    .font(DashboardType.caption).foregroundStyle(palette.muted)
+            }
+            Group {
+              if let gitChanges {
+                if let lines=gitChanges.lines,let diffOutline {
+                    VStack(alignment:.leading,spacing:6) {
+                    HStack(spacing:8) {
+                        Text("+\(diffOutline.additions)").foregroundStyle(palette.green)
+                            .accessibilityLabel("\(diffOutline.additions) added lines")
+                        Text("−\(diffOutline.removals)").foregroundStyle(palette.color(palette.dark ? 0xffaaa2 : 0x982b2d))
+                            .accessibilityLabel("\(diffOutline.removals) removed lines")
+                        if diffOutline.truncated {Text("shown").foregroundStyle(palette.muted)}
+                        Spacer(minLength:4)
+                        Text(selectedHunk.map{"\($0+1) of \(diffOutline.hunks.count)"} ??
+                             "\(diffOutline.hunks.count) " + (diffOutline.hunks.count == 1 ? "section" : "sections"))
+                            .foregroundStyle(palette.muted).lineLimit(1)
+                        Button{stepHunk(-1)}label:{Image(systemName:"chevron.up")}
+                            .accessibilityLabel("Previous change section").help("Previous change section")
+                            .disabled(diffOutline.hunks.isEmpty)
+                        Button{stepHunk(1)}label:{Image(systemName:"chevron.down")}
+                            .accessibilityLabel("Next change section").help("Next change section")
+                            .disabled(diffOutline.hunks.isEmpty)
+                    }.font(DashboardType.caption.monospacedDigit())
+                    ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment:.leading,spacing:0) {
+                            ForEach(lines.indices,id:\.self) { i in
+                                let line=lines[i]
+                                let marker = line.first
+                                let isDiffRow = marker == "+" || marker == "-" || marker == " "
+                                let tint = marker == "+" ? palette.green : marker == "-" ? palette.color(palette.dark ? 0xffaaa2 : 0x982b2d) : palette.text
+                                Group {
+                                    if isDiffRow {
+                                        HStack(alignment:.top,spacing:8) {
+                                            Text(verbatim:String(marker ?? " "))
+                                                .frame(width:12,alignment:.center)
+                                                .accessibilityHidden(true)
+                                            let content = String(line.dropFirst())
+                                            Text(verbatim:content.isEmpty ? " " : content)
+                                                .frame(maxWidth:.infinity,alignment:.leading)
+                                                .accessibilityLabel(Text(verbatim:line))
+                                        }
+                                    } else {
+                                        Text(verbatim:line.isEmpty ? " " : line)
+                                    }
+                                }
+                                .foregroundStyle(tint)
+                                .padding(.horizontal,7).padding(.vertical,2)
+                                .frame(minWidth:140,maxWidth:.infinity,alignment:.leading)
+                                .background { Rectangle().fill(marker == "+" ? palette.green.opacity(0.10) : marker == "-" ? Color.red.opacity(0.09) : line.hasPrefix("@@") ? palette.text.opacity(0.07) : .clear) }
+                                .id(i)
+                            }
+                        }.font(.system(.callout,design:.monospaced)).textSelection(.enabled)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                    }.background { Rectangle().fill(palette.card) }
+                    .clipShape(RoundedRectangle(cornerRadius:8,style:.continuous))
+                    .onChange(of:selectedHunk) { _,i in
+                        if let i,diffOutline.hunks.indices.contains(i) {proxy.scrollTo(diffOutline.hunks[i],anchor:.top)}
+                    }
+                    }
+                    }
+                } else {
+                    ContentUnavailableView("No changes to display",systemImage:"doc.text.magnifyingglass",description:Text(gitChanges.explanation))
+                }
+              } else {ProgressView("Reading Git changes…")}
+            }
+            // All states occupy the same remainder of the preview. The next mode
+            // or an empty diff must not collapse the stack to its intrinsic size.
+            .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.center)
+        }
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+        .task(id:changeRefresh) {
+            let file=file,root=project.root,basis=gitBasis
+            let checkHistory=automaticHistory
+            automaticHistory=false
+            let work=Task.detached(priority:.utility){LocalGitChanges.load(file,under:root,basis:basis)}
+            var result=await work.value
+            guard !Task.isCancelled else{return}
+            if checkHistory && basis == .working && result == .clean {
+                gitBasis = .latestCommit
+                result=await Task.detached(priority:.utility){LocalGitChanges.load(file,under:root,basis:.latestCommit)}.value
+                guard !Task.isCancelled else{return}
+            }
+            diffOutline=result.lines.map(LocalGitChanges.Outline.init)
+            gitChanges=result
+        }
+    }
+    private func resetChanges(){gitChanges=nil;diffOutline=nil;selectedHunk=nil}
+    private func stepHunk(_ direction:Int) {
+        guard let count=diffOutline?.hunks.count,count>0 else{return}
+        if let previous=selectedHunk {selectedHunk=(previous+direction+count)%count}
+        else {selectedHunk=direction>0 ? 0 : count-1}
+    }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             ViewThatFits(in:.horizontal) {
@@ -358,7 +483,12 @@ struct ProjectDocument: View {
             }
             Divider()
 
-            if loading {ProgressView("Reading local file…").frame(maxWidth:.infinity,maxHeight:.infinity)}
+            Button(showingChanges ? "Show document" : "Show changes") {
+                showingChanges.toggle()
+                if !showingChanges { hasOpenedDocument=true;automaticHistory=false;resetChanges();gitBasis = .working }
+            }.help("Compare this tracked text file with Git HEAD")
+            if showingChanges {changesPane}
+            else if loading {ProgressView("Reading local file…").frame(maxWidth:.infinity,maxHeight:.infinity)}
             else if let lines {
                 findBar
                 ScrollViewReader { proxy in
@@ -386,9 +516,11 @@ struct ProjectDocument: View {
                     }
                 }
             } else {ContentUnavailableView("Document unavailable",systemImage:"doc",description:Text("The file is missing, unreadable, or exceeds 2 MB."))}
-        }.font(DashboardType.body).foregroundStyle(palette.text).padding(20).frame(maxWidth:.infinity,maxHeight:.infinity)
+        }.font(DashboardType.body).foregroundStyle(palette.text).padding(20)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .background(palette.paper)
-        .task(id:file) {
+        .task(id:DocumentLoad(file:file,needed:hasOpenedDocument)) {
+            guard hasOpenedDocument else{return}
             loading=true
             let file=file,root=project.root
             let result=await Task.detached(priority:.utility){
@@ -410,7 +542,7 @@ struct ProjectDocument: View {
             guard !Task.isCancelled,findInput==request else{return}
             matches=result;currentMatch=0;appliedFindQuery=request.query;finding=false;findRevision+=1
         }
-        .onDisappear{lines=nil;matches=[];appliedFindQuery="";loading=true}
+        .onDisappear{lines=nil;matches=[];appliedFindQuery="";loading=true;resetChanges();showingChanges=false}
         .environment(\.openURL,OpenURLAction{ url in
             // Local links are explicit user clicks; only reveal files inside the project.
             if let scheme=url.scheme, scheme == "https" || scheme == "http" { return .systemAction }
@@ -664,6 +796,7 @@ struct PassiveHome: View {
     @PassiveState private var changesExpanded=false
     @PassiveState private var previewProjectID:String?
     @PassiveState private var previewQuery=""
+    @PassiveState private var previewChangeEntry=false
     @PassiveState private var buildDetail:LocalFile?
     @PassiveState private var document:LocalFile?
     @PassiveState private var gallery:MediaSession?
@@ -681,7 +814,7 @@ struct PassiveHome: View {
     }
     private func closePreview() {
         if gallery != nil {Task{await ThumbnailLoader.gallery.purge()}}
-        document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery=""
+        document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery="";previewChangeEntry=false
     }
     private func goToProject(_ project:LocalProject,showChanges:Bool=false){
         closePreview()
@@ -778,7 +911,7 @@ struct PassiveHome: View {
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
                         ResizablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette){
-                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery)
+                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry)
                         }
                     }
                 }
@@ -1010,12 +1143,12 @@ struct PassiveHome: View {
     }
     /// Opening a file is a modal action, not navigation. Keep the underlying
     /// scroll view, filter, query, and selection alive until explicitly leaving.
-    private func openResult(project p:LocalProject,kind:LocalSearchKind,fileID:String?,query:String=""){
+    private func openResult(project p:LocalProject,kind:LocalSearchKind,fileID:String?,query:String="",changeEntry:Bool=false){
         closePreview()
         switch kind {
         case .project:goToProject(p)
         case .document,.history:
-            if let file=p.documents.first(where:{$0.id==fileID}) {previewProjectID=p.id;previewQuery=query;document=file}
+            if let file=p.documents.first(where:{$0.id==fileID}) {previewProjectID=p.id;previewQuery=query;previewChangeEntry=changeEntry;document=file}
         case .media:
             if let file=p.media.first(where:{$0.id==fileID}),let session=MediaSession(media:p.media,selected:file) {previewProjectID=p.id;gallery=session}
         case .build:
@@ -1072,9 +1205,9 @@ struct PassiveHome: View {
                 }
             }
     }
-    func openEntry(_ entry:RecentFile) {
+    func openEntry(_ entry:RecentFile,changeEntry:Bool=false) {
         guard let p=store.projects.first(where:{$0.id==entry.projectID}) else{return}
-        openResult(project:p,kind:entry.kind,fileID:entry.file.id)
+        openResult(project:p,kind:entry.kind,fileID:entry.file.id,changeEntry:changeEntry)
     }
     func entryRow(_ entry:RecentFile,allowUnpin:Bool=false,thumbnail:Bool=false)->some View {
         Button{openEntry(entry)}label:{
@@ -1188,7 +1321,7 @@ struct PassiveHome: View {
             LazyVStack(alignment:.leading,spacing:6){
                 ForEach(displayed){change in
                     let entry=change.entry
-                    Button{openEntry(entry)}label:{
+                    Button{openEntry(entry,changeEntry:change.opensGitChanges)}label:{
                         HStack(alignment:.center,spacing:9){
                             Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:20)
                             VStack(alignment:.leading,spacing:2){
@@ -1203,6 +1336,7 @@ struct PassiveHome: View {
                             Image(systemName:"chevron.right").font(.caption).foregroundStyle(palette.muted)
                         }.padding(.vertical,4).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel(change.kind.rawValue+" "+entry.file.name)
+                        .help(change.opensGitChanges ? "Open this document’s Git changes" : "Open file")
                 }
             }
             if changes.count>3 {

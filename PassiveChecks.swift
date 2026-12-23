@@ -11,6 +11,7 @@ enum PassiveChecks {
         func mkdir(_ u:URL)throws{try fm.createDirectory(at:u,withIntermediateDirectories:true)}
         func put(_ value:String,_ u:URL)throws{try Data(value.utf8).write(to:u)}
         func check(_ test:Bool,_ message:String)throws{if !test{throw Failure(description:message)}}
+        try gitChanges(in:base.appendingPathComponent("git-diff"))
         let previewMinimum=CGSize(width:360,height:300),previewContainer=CGSize(width:1200,height:900)
         let initialPreview=PreviewSizing.bounded(CGSize(width:850,height:850),minimum:previewMinimum,in:previewContainer)
         try check(initialPreview==CGSize(width:850,height:850),"default preview size preserved where it fits")
@@ -159,6 +160,9 @@ enum PassiveChecks {
         try check(changes.first(where:{$0.entry.file.name=="extra.png"})?.kind == .new,"new media identified by path")
         try check(changes.first(where:{$0.entry.file.name=="Main.app"})?.kind == .updated,"same-version rebuild identified as updated")
         try check(zip(changes,changes.dropFirst()).allSatisfy{$0.entry.file.modified >= $1.entry.file.modified},"changed files newest first")
+        try check(changes.allSatisfy{$0.opensGitChanges == ($0.kind == .updated && $0.entry.kind == .document)},"only updated documents request Git mode from the badge")
+        let outline=LocalGitChanges.Outline(["@@ -1 +1 @@", "-old", "+new", " unchanged", "@@ -7 +7 @@", "+other", "Preview limited to some lines."])
+        try check(outline.additions==2 && outline.removals==1 && outline.hunks==[0,4] && outline.truncated,"diff counts and hunk positions")
         try check(reloaded.changeList(in:more)==changes,"reading list does not acknowledge changes")
         reloaded.save(defaults)
         try check(DashboardPreferences.load(defaults).changeList(in:more)==changes,"unacknowledged list survives relaunch")
@@ -310,4 +314,90 @@ enum PassiveChecks {
         try check(!RelevantProjectChange.matches(root:actual.deletingLastPathComponent(),path:actual.appendingPathComponent("Unity/Library/Temp/foo").path),"unrelated Unity files ignored")
         try check(!RelevantProjectChange.matches(root:actual.deletingLastPathComponent(),path:actual.appendingPathComponent("Previews/Rollback/old.png").path),"rollback changes ignored")
     }
+
+    static func gitChanges(in repo:URL) throws {
+        let fm=FileManager.default
+        try fm.createDirectory(at:repo,withIntermediateDirectories:true)
+        func check(_ value:Bool,_ label:String) throws {if !value {throw Failure(description:"Git changes: "+label)}}
+        func git(_ args:String...) throws {
+            let p=Process();p.executableURL=URL(fileURLWithPath:"/usr/bin/git")
+            p.currentDirectoryURL=repo
+            p.environment=ProcessInfo.processInfo.environment.filter{!$0.key.hasPrefix("GIT_")}.merging(["GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"]){_,new in new}
+            p.arguments=["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false"]+args
+            p.standardOutput=FileHandle.nullDevice;p.standardError=FileHandle.nullDevice
+            try p.run();p.waitUntilExit()
+            try check(p.terminationStatus==0,args.joined(separator:" "))
+        }
+        func file(_ name:String)->LocalFile {LocalFile(url:repo.appendingPathComponent(name),modified:Date(),bytes:0)}
+        func write(_ name:String,_ text:String) throws {try Data(text.utf8).write(to:file(name).url)}
+        func read(_ name:String,_ basis:LocalGitChanges.Basis = .working)->LocalGitChanges.Result {LocalGitChanges.load(file(name),under:repo,basis:basis)}
+        try write("STATUS.md","Absent repository")
+        try check(read("STATUS.md") == .noRepository,"no repository")
+        try git("init","-q")
+        try check(read("STATUS.md") == .untracked,"untracked")
+        try git("add","STATUS.md")
+        guard case .patch(let unborn)=read("STATUS.md") else {throw Failure(description:"Git changes: unborn HEAD")}
+        try check(unborn.contains("+Absent repository"),"first added document")
+        try check(read("STATUS.md",.latestCommit) == .noHistory,"unborn HEAD has no history")
+        try write("STATUS.md","Old line\nShared line\n")
+        try write("README.md","A\n")
+        try write("BRIEF.md","Sibling text\n")
+        try write("GOALS.md","Secret binary\u{0}\n")
+        try git("add","STATUS.md","README.md","BRIEF.md","GOALS.md")
+        try git("commit","-qm","Initial fixture")
+        try check(read("STATUS.md") == .clean,"clean")
+        guard case .committed(let rootID,let rootLines)=read("STATUS.md",.latestCommit) else {throw Failure(description:"Git changes: initial commit history")}
+        try check(rootID.count==10 && rootLines.contains("+Old line") && !rootLines.contains("-Old line"),"initial commit diff")
+        try write("STATUS.md","Latest committed line\nShared line\n")
+        try git("add","STATUS.md")
+        try git("commit","-qm","Update target")
+        try write("BRIEF.md","An unrelated newer commit\n")
+        try git("add","BRIEF.md")
+        try git("commit","-qm","Update sibling")
+        try check(read("STATUS.md") == .clean,"clean after unrelated commit")
+        guard case .committed(let commitID,let history)=read("STATUS.md",.latestCommit) else {throw Failure(description:"Git changes: recent committed diff")}
+        try check(commitID != rootID && history.contains("-Old line") && history.contains("+Latest committed line") && !history.joined().contains("unrelated"),"latest relevant commit, not repository tip")
+        try git("mv","BRIEF.md","Renamed [note].md")
+        try git("commit","-qm","Rename note")
+        guard case .committed(_,let rename)=read("Renamed [note].md",.latestCommit) else {throw Failure(description:"Git changes: renamed path history")}
+        try check(rename.contains("+An unrelated newer commit"),"renamed path shown honestly as its addition")
+        try write("BRIEF.md","New untracked note")
+        try git("add","BRIEF.md")
+
+        try check(read("GOALS.md") == .unsupported,"binary")
+        try write("GOALS.md","Text in working copy")
+        try check(read("GOALS.md") == .unsupported,"binary at HEAD")
+        try write("STATUS.md","Staged line\nShared line\n")
+        try git("add","STATUS.md")
+        try write("STATUS.md","Revised line\nShared line\n")
+        try write("BRIEF.md","Changed sibling should not appear")
+        try write(".gitattributes","*.md diff=fixture filter=fixture\n")
+        try git("config","diff.fixture.command","touch should-not-run")
+        try git("config","diff.fixture.textconv","touch should-not-run")
+        try git("config","filter.fixture.clean","touch should-not-run")
+        let index=repo.appendingPathComponent(".git/index")
+        let before=try Data(contentsOf:index)
+        guard case .patch(let lines)=read("STATUS.md") else {throw Failure(description:"Git changes: working vs HEAD patch unavailable")}
+        try check(lines.contains("-Latest committed line") && lines.contains("+Revised line") && !lines.contains("+Staged line") && !lines.joined().contains("sibling"),"exact file, HEAD not index")
+        let after=try Data(contentsOf:index)
+        try check(before==after && !fm.fileExists(atPath:repo.appendingPathComponent("should-not-run").path),"index unchanged and project diff/filter commands not executed")
+        try write("A[1].md","Exact path")
+        try write("A1.md","Not the same")
+        try git("--literal-pathspecs","add","A[1].md")
+        guard case .patch(let added)=read("A[1].md") else {throw Failure(description:"Git changes: literal added path")}
+        try check(added.contains("+Exact path") && !added.joined().contains("Not the same"),"literal path and staged add")
+        try check(read("A1.md") == .untracked,"sibling glob is not tracked")
+        try check(read("A[1].md",.latestCommit) == .noHistory,"new tracked path has no committed history")
+        try write("Empty.md","")
+        try git("add","Empty.md")
+        try check(read("Empty.md") == .emptyAddition,"empty addition is not clean")
+        try fm.removeItem(at:file("README.md").url)
+        try check(read("README.md") == .missing,"missing")
+        try fm.createSymbolicLink(at:file("README.md").url,withDestinationURL:file("STATUS.md").url)
+        try check(read("README.md") == .missing,"symlink")
+        try write("STATUS.md",String(repeating:"a", count:524289))
+        try check(read("STATUS.md") == .tooLarge,"bounded working input")
+        print("Git changes: clean, latest relevant commit, initial/no history, renamed path, staged/unstaged, exact paths, binary/missing/untracked, no index or driver changes passed")
+    }
+
 }
