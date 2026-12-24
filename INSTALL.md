@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.6-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.7-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -73,9 +73,11 @@ There is no manual refresh button and no agent integration. While Dashboard is o
 
 Click a green new/changed badge to open the project's expanded change list. Normal project navigation shows its compact list. Changes stay pending until you choose **Mark all as seen**; this does not mark a build tested. See [review new and updated files](README.md#review-new-and-updated-files).
 
-### Resizing previews
+### Project tabs, browsing and previews
 
-Drag the bottom-right corner grip of any document, build or media popup. The system resize pointer appears over the grip. Preview contents adapt to the new size; document text reflows and media retains its aspect ratio. Use Done or Escape to return to the same list.
+Choose **Maximise** at the centre of any document, build or media preview header to fill the window, or **Restore** to return to its default size. Text reflows and media retains its aspect ratio. Use Done or Escape to return to the same list; reopening starts at its default size.
+
+Project tabs stay open when you return Home. Switch between them to resume your scroll position, expanded changes and media layout. Close a tab to release its state. Recent activity and project media provide compact List and visual Gallery modes. Review offers a project filter; the global badge always shows the total.
 
 ## Upgrading
 

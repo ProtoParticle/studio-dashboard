@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.19.7 — project tabs and flexible browsing
+
+- Open multiple project tabs with individual scroll positions, expanded changes and media layout; inactive pages unload and share one scanner/store.
+- Switch between compact metadata-only lists and visual galleries in Recent activity and project media.
+- Filter Review by project without changing the total badge.
+- Centre Maximise / Restore in document, build and media previews; closing resets their size.
+- Native Apple Silicon interface and isolated regression tests verified; universal source and preview build compiled.
+
 ## 0.19.6 — on-demand document changes
 
 - Open updated tracked documents directly in a Git comparison; clean working files fall back to the latest relevant committed change.

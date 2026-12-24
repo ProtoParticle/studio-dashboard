@@ -4,16 +4,50 @@ import CoreServices
 import SQLite3
 import Darwin
 
-/// Modal previews remain centred; doubling the corner drag keeps the handle
-/// under the pointer while both edges move. Clamping respects smaller windows.
+/// Normal previews are centred and bounded; maximised previews fill the content area.
 enum PreviewSizing {
     static func bounded(_ desired:CGSize,minimum:CGSize,in container:CGSize)->CGSize {
         let maxWidth=max(1,container.width-26),maxHeight=max(1,container.height-26)
         return CGSize(width:min(maxWidth,max(min(minimum.width,maxWidth),desired.width)),
                       height:min(maxHeight,max(min(minimum.height,maxHeight),desired.height)))
     }
-    static func resized(from start:CGSize,translation:CGSize,minimum:CGSize,in container:CGSize)->CGSize {
-        bounded(CGSize(width:start.width+translation.width*2,height:start.height+translation.height*2),minimum:minimum,in:container)
+    static func size(_ desired:CGSize,minimum:CGSize,in container:CGSize,maximised:Bool)->CGSize {
+        maximised ? CGSize(width:max(1,container.width),height:max(1,container.height)) : bounded(desired,minimum:minimum,in:container)
+    }
+}
+
+/// Session-only navigation. Tabs retain small view state, never mounted project views or decoded media.
+struct ProjectTabState {
+    private(set) var ids:[String] = []
+    private(set) var selected:String?
+    private final class ScrollMemory {var values:[String:CGFloat]=[:]}
+    private let memory=ScrollMemory()
+    var offsets:[String:CGFloat] {memory.values}
+    private(set) var expanded:Set<String> = []
+    init(initial:String?=nil) {
+        if let initial {open(initial)}
+    }
+    mutating func open(_ id:String,showChanges:Bool=false) {
+        if !ids.contains(id) {ids.append(id)}
+        selected=id
+        if showChanges {expanded.insert(id)}
+    }
+    mutating func home(){selected=nil}
+    mutating func close(_ id:String) {
+        guard let index=ids.firstIndex(of:id) else{return}
+        ids.remove(at:index)
+        memory.values.removeValue(forKey:id);expanded.remove(id)
+        if selected==id {selected=ids.isEmpty ? nil:ids[min(index,ids.count-1)]}
+    }
+    mutating func reconcile(_ available:Set<String>) {
+        for id in ids where !available.contains(id) {close(id)}
+    }
+    func setOffset(_ offset:CGFloat,for id:String) {
+        if ids.contains(id),offset.isFinite {memory.values[id]=max(0,offset)}
+    }
+    mutating func setChanges(_ open:Bool,for id:String) {
+        guard ids.contains(id) else{return}
+        if open {expanded.insert(id)} else {expanded.remove(id)}
     }
 }
 

@@ -13,20 +13,23 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 - Read-only project summaries, Git status, Markdown previews, and clickable new/updated file badges with an expandable project changes list.
 - On-demand Git document comparisons with added and removed lines, counts, context, and previous/next change navigation.
 - Adaptive, on-demand search with optional history, in-document Find, match counts and navigation. Small collections stay in memory; large collections switch to a temporary local disk index.
-- Full-tile click targets, resizable document/build/media previews with a native macOS resize cursor, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
+- Full-tile click targets, centred Maximise / Restore for document/build/media previews, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
+- Closable project tabs with retained scroll position and media view; compact List or visual Gallery in Recent activity and project media; project filtering in Review.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
 
 ## Screenshots
 
 | Review queue | Recent activity |
 | --- | --- |
-| ![Builds awaiting manual review](docs/screenshots/02-review.png) | ![Recent files and preview thumbnails in light appearance](docs/screenshots/03-recent-activity.png) |
+| ![Builds awaiting manual review](docs/screenshots/02-review.png) | ![Recent activity gallery and filters in light appearance](docs/screenshots/03-recent-activity.png) |
 
 [Project overview with documents, builds and media](docs/screenshots/04-project.png) · [Document Find with match navigation](docs/screenshots/05-document-find.png)
 
 ![Expanded project changes panel showing new and updated files, with Mark all as seen](docs/screenshots/06-changes.png)
 
 ![Git comparison of a fictional document with colour-coded additions, removals and change navigation](docs/screenshots/07-git-diff.png)
+
+![Three open project tabs with individual scroll position and compact media list](docs/screenshots/08-project-tabs.png)
 
 ## Quick start
 
@@ -42,7 +45,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.6) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.7) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -83,7 +86,7 @@ The latest refresh time is displayed at the bottom of the window. No agent needs
 
 ### Memory use and search
 
-- Project tiles and Recent Activity retain lightweight file metadata and short status summaries, not full documents or decoded galleries. Thumbnails are loaded for visible rows and their view data is released when they disappear. The shared image caches use 48 MiB (grid) and 64 MiB (gallery) target budgets; these are cache targets, not hard limits on total app memory. Gallery cache entries are cleared when the gallery closes, both image caches when leaving a project or receiving macOS memory pressure. Thumbnails are decoded from their original files, never written to a disk thumbnail cache.
+- Project tiles and Recent Activity retain lightweight file metadata and short status summaries, not full documents or decoded galleries. Thumbnails are loaded for visible gallery tiles; metadata-only lists do not decode them. View data is released when items disappear. The shared image caches use 48 MiB (grid) and 64 MiB (gallery) target budgets; these are cache targets, not hard limits on total app memory. Gallery cache entries are cleared when the gallery closes, both image caches when leaving a project or receiving macOS memory pressure. Thumbnails are decoded from their original files, never written to a disk thumbnail cache.
 - The first search builds an index; unchanged records are reused and disabled history is excluded. Searches rank matching files before generating excerpts for the displayed results, which retain only metadata and short excerpts.
 - At 32 MiB of eligible searchable source text (not total app RAM), or when macOS signals memory pressure, the search index switches to a private temporary SQLite database with an approximately 8 MiB page-cache target. It can return to RAM on a later index refresh below 24 MiB when pressure is normal. The gap prevents repeated switching; files are updated incrementally. If disk indexing fails, search streams recognised documents one at a time.
 - SQLite manages the temporary database and removes it when closed; there is no persistent search-index database, dependency install, remote processing or project modification. Very large first searches can take longer while indexing. Actual memory and timings vary with content and hardware.
@@ -100,9 +103,13 @@ Open an updated document from the changes list to see its local Git comparison. 
 
 This is a Git comparison, not an exact diff from the last acknowledgement. New documents open normally; untracked files, unavailable history, non-text files and oversized diffs show an explanatory state rather than an invented comparison. A renamed path may appear as an addition. Git processing happens only on request or Refresh; no background history scan, staging, commits, external diffs, hooks or network access. The optional system Git executable must be available.
 
-### Navigate and resize previews
+### Project tabs, browsing and previews
 
-Click anywhere inside a project card or file row to open it, including empty padding. Stars, change badges and explicit controls keep their own actions. File previews do not take you away from your current list. Drag the small diagonal grip at the preview's bottom-right corner to resize within the main window. Text reflows and scrolls, and images and video preserve their aspect ratios. The pointer uses macOS's built-in frame-resize cursor.
+Click anywhere inside a project card or file row to open it, including empty padding. Stars, change badges and explicit controls keep their own actions. File previews do not take you away from your current list. Use the centred **Maximise** button to fill the Dashboard window and **Restore** to return to the default size. Text reflows and scrolls, images and video preserve their aspect ratios, and closing a preview resets its size.
+
+Opening a project creates or selects its tab. Use Home to return to the main view and the close button to release a tab. Each project remembers its scroll position, expanded changes and media view during the session. Inactive project pages are unmounted, so tabs do not duplicate the scanner or retain whole galleries.
+
+Switch **List / Gallery** in Recent activity and in project media. List is compact and metadata-only; Gallery loads visible thumbnails progressively. The Review project filter shows counts by project without changing the global amber badge.
 
 The app itself has no automatic software updater; the current tested preview is available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). Superseded early public preview downloads were retired; their source versions remain available via the [Git tags](https://github.com/ProtoParticle/studio-dashboard/tags) and [changelog](CHANGELOG.md). See [upgrading](INSTALL.md#upgrading).
 
@@ -112,6 +119,6 @@ See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app prefer
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing bounds, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing, tab state and scroll-position storage, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.

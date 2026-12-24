@@ -279,6 +279,8 @@ struct ProjectDocument: View {
     @PassiveState private var loading=true
     let done:()->Void
     var openProject:(()->Void)? = nil
+    let maximised:Bool
+    let toggleMaximise:()->Void
     @PassiveState private var findQuery:String
     @PassiveState private var appliedFindQuery=""
     @PassiveState private var finding=false
@@ -297,9 +299,9 @@ struct ProjectDocument: View {
     private struct DocumentLoad:Equatable {let file:LocalFile;let needed:Bool}
     private struct FindInput:Equatable {let query:String;let revision:Int}
     private var findInput:FindInput {FindInput(query:findQuery,revision:documentRevision)}
-    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false){
+    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false,maximised:Bool=false,toggleMaximise:@escaping ()->Void={}){
         self.file=file;self.project=project;self.palette=palette;self.done=done;self.openProject=openProject
-        self.changeEntry=changeEntry
+        self.changeEntry=changeEntry;self.maximised=maximised;self.toggleMaximise=toggleMaximise
         _showingChanges=PassiveState(wrappedValue:changeEntry)
         _hasOpenedDocument=PassiveState(wrappedValue:!changeEntry)
         _automaticHistory=PassiveState(wrappedValue:changeEntry)
@@ -346,16 +348,9 @@ struct ProjectDocument: View {
             Text(project.name+" · "+file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
         }
     }
-    private var documentActions:some View {
-        ViewThatFits(in:.horizontal) {
-            HStack(spacing:8){documentActionButtons}
-            VStack(alignment:.trailing,spacing:6){documentActionButtons}
-        }
-    }
     @ViewBuilder private var documentActionButtons:some View {
         if let openProject {Button("Open project",action:openProject)}
         Button("Reveal in Finder"){NSWorkspace.shared.activateFileViewerSelecting([file.url])}
-        Button("Done",action:done).keyboardShortcut(.cancelAction)
     }
     private var changesPane:some View {
         VStack(alignment:.leading,spacing:10) {
@@ -470,16 +465,10 @@ struct ProjectDocument: View {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            ViewThatFits(in:.horizontal) {
-                HStack {
-                    documentHeading
-                    Spacer(minLength:8)
-                    documentActions
-                }
-                VStack(alignment:.leading,spacing:6){
-                    documentHeading
-                    HStack {Spacer();documentActions}
-                }
+            CentredPreviewHeader(maximised:maximised,toggle:toggleMaximise,done:done){
+                documentHeading
+            } actions:{
+                documentActionButtons
             }
             Divider()
 
@@ -707,79 +696,125 @@ struct GalleryKeys: NSViewRepresentable {
     }
 }
 
-/// Track AppKit mouse events in window coordinates. SwiftUI may re-layout
-/// the corner as the modal grows, but the mouse sequence remains with this view.
-private struct PreviewResizeHandle:NSViewRepresentable {
-    let onStart:()->Void
-    let onDrag:(CGSize)->Void
-    let onEnd:()->Void
-    func makeNSView(context:Context)->Handle {Handle()}
-    func updateNSView(_ view:Handle,context:Context) {
-        view.onStart=onStart;view.onDrag=onDrag;view.onEnd=onEnd
-    }
-    final class Handle:NSView {
-        var onStart:()->Void={}
-        var onDrag:(CGSize)->Void={_ in}
-        var onEnd:()->Void={}
-        private var origin:NSPoint?
-        override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
-        // macOS 15+ provides the same diagonal frame-resize pointer used by
-        // native windows, including the owner's pointer size and colour settings.
-        private var resizeCursor:NSCursor {.frameResize(position:.bottomRight,directions:.all)}
-        override func resetCursorRects(){super.resetCursorRects();addCursorRect(bounds,cursor:resizeCursor)}
-        override func mouseDown(with event:NSEvent) {
-            origin=event.locationInWindow
-            onStart()
+/// Shared native-style preview controls. Expansion stays inside the current window.
+private struct PreviewMaximiseButton:View {
+    let maximised:Bool
+    let action:()->Void
+    var body:some View {
+        Button(action:action){
+            Label(maximised ? "Restore" : "Maximise",systemImage:maximised ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .labelStyle(.titleAndIcon)
         }
-        override func mouseDragged(with event:NSEvent){
-            guard let origin else{return}
-            let current=event.locationInWindow
-            onDrag(CGSize(width:current.x-origin.x,height:origin.y-current.y))
-        }
-        override func mouseUp(with event:NSEvent){origin=nil;onEnd()}
+        .accessibilityLabel(maximised ? "Restore preview" : "Maximise preview")
+        .help(maximised ? "Return to the default preview size" : "Fill the Dashboard window")
     }
 }
-/// A shared, bounded bottom-right drag handle for all three preview kinds.
-private struct ResizablePreview<Content:View>:View {
+
+/// Three equalised columns keep the main preview control exactly centred.
+private struct PreviewHeaderLayout:Layout {
+    let spacing:CGFloat = 8
+    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ())->CGSize {
+        guard subviews.count==3 else{return .zero}
+        let middle=subviews[1].sizeThatFits(.unspecified)
+        let idealSide=max(subviews[0].sizeThatFits(.unspecified).width,subviews[2].sizeThatFits(.unspecified).width)
+        let width=proposal.width ?? (idealSide*2+middle.width+spacing*2)
+        let side=max(0,(width-middle.width-spacing*2)/2)
+        let sideProposal=ProposedViewSize(width:side,height:nil)
+        let height=max(middle.height,subviews[0].sizeThatFits(sideProposal).height,subviews[2].sizeThatFits(sideProposal).height)
+        return CGSize(width:width,height:height)
+    }
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()){
+        guard subviews.count==3 else{return}
+        let middle=subviews[1].sizeThatFits(.unspecified)
+        let side=max(0,(bounds.width-middle.width-spacing*2)/2)
+        let sideProposal=ProposedViewSize(width:side,height:nil)
+        subviews[0].place(at:CGPoint(x:bounds.minX,y:bounds.midY),anchor:.leading,proposal:sideProposal)
+        subviews[1].place(at:CGPoint(x:bounds.midX,y:bounds.midY),anchor:.center,proposal:.unspecified)
+        subviews[2].place(at:CGPoint(x:bounds.maxX,y:bounds.midY),anchor:.trailing,proposal:sideProposal)
+    }
+}
+private struct CentredPreviewHeader<Heading:View,Actions:View>:View {
+    let heading:Heading
+    let actions:Actions
+    let maximised:Bool
+    let toggle:()->Void
+    let done:()->Void
+    init(maximised:Bool,toggle:@escaping ()->Void,done:@escaping ()->Void,@ViewBuilder heading:()->Heading,@ViewBuilder actions:()->Actions){
+        self.heading=heading();self.actions=actions();self.maximised=maximised;self.toggle=toggle;self.done=done
+    }
+    private var maximise:some View {PreviewMaximiseButton(maximised:maximised,action:toggle)}
+    private var close:some View {Button("Done",action:done).keyboardShortcut(.cancelAction)}
+    var body:some View {
+        ViewThatFits(in:.horizontal){
+            PreviewHeaderLayout{
+                heading
+                maximise
+                HStack(spacing:8){actions;close}
+            }
+            VStack(alignment:.leading,spacing:6){
+                heading
+                PreviewHeaderLayout{
+                    Color.clear.frame(width:0,height:0)
+                    maximise
+                    close
+                }
+                HStack(spacing:6){Spacer(minLength:0);actions}.controlSize(.small)
+            }
+        }
+    }
+}
+
+private struct MaximisablePreview<Content:View>:View {
     let container:CGSize
     let initial:CGSize
     let minimum:CGSize
     let palette:PassivePalette
+    let maximised:Bool
     let content:Content
-    @PassiveState private var preferred:CGSize?
-    @PassiveState private var dragStart:CGSize?
-    init(container:CGSize,initial:CGSize,minimum:CGSize,palette:PassivePalette,@ViewBuilder content:()->Content) {
-        self.container=container;self.initial=initial;self.minimum=minimum;self.palette=palette;self.content=content()
+    init(container:CGSize,initial:CGSize,minimum:CGSize,palette:PassivePalette,maximised:Bool,@ViewBuilder content:()->Content) {
+        self.container=container;self.initial=initial;self.minimum=minimum;self.palette=palette;self.maximised=maximised;self.content=content()
     }
-    private var size:CGSize {PreviewSizing.bounded(preferred ?? initial,minimum:minimum,in:container)}
+    private var size:CGSize {PreviewSizing.size(initial,minimum:minimum,in:container,maximised:maximised)}
     var body:some View {
         content.frame(width:size.width,height:size.height)
             .background(palette.paper)
-            .clipShape(RoundedRectangle(cornerRadius:16))
-            .shadow(radius:20)
-            .overlay(alignment:.bottomTrailing){
-                // A quiet corner grip rather than a faux button or resize icon.
-                // The system diagonal resize cursor appears over the whole grip.
-                Path { path in
-                    path.move(to:CGPoint(x:15,y:25));path.addLine(to:CGPoint(x:25,y:15))
-                    path.move(to:CGPoint(x:21,y:25));path.addLine(to:CGPoint(x:25,y:21))
-                }.stroke(palette.muted.opacity(0.58),style:StrokeStyle(lineWidth:1.2,lineCap:.round))
-                    .frame(width:28,height:28)
-                    .contentShape(Rectangle())
-                    .overlay {
-                        PreviewResizeHandle(onStart:{dragStart=size},onDrag:{translation in
-                            if let dragStart {preferred=PreviewSizing.resized(from:dragStart,translation:translation,minimum:minimum,in:container)}
-                        },onEnd:{dragStart=nil}).accessibilityHidden(true)
-                    }
-                    .accessibilityElement(children:.ignore)
-                    .accessibilityLabel("Resize preview")
-                    .accessibilityHint("Drag diagonally to change preview size")
-                    .accessibilityAdjustableAction{direction in
-                        let step:CGFloat=direction == .increment ? 80:-80
-                        preferred=PreviewSizing.bounded(CGSize(width:size.width+step,height:size.height+step),minimum:minimum,in:container)
-                    }
-                    .help("Drag to resize the preview")
-                    .padding(5)
+            .clipShape(RoundedRectangle(cornerRadius:maximised ? 0 : 16))
+            .shadow(radius:maximised ? 0 : 20)
+    }
+}
+
+/// Only the visible scroll view is mounted. Restore its last measured logical
+/// offset after the lazy content has laid out; updates never touch the filesystem.
+private struct RememberedProjectScroll<Content:View>:View {
+    let initialOffset:CGFloat
+    let save:(CGFloat)->Void
+    @ViewBuilder let content:()->Content
+    @PassiveState private var scroll=ScrollPosition()
+    @PassiveState private var restoring=true
+    @PassiveState private var current:CGFloat=0
+    var body:some View {
+        ScrollView {content()}
+            .scrollPosition($scroll)
+            .onScrollGeometryChange(for:CGFloat.self) { g in
+                max(0,g.contentOffset.y+g.contentInsets.top)
+            } action: { _,new in
+                current=new
+                if !restoring {save(new)}
+            }
+            .onScrollPhaseChange { _,phase in
+                // If someone scrolls immediately, their input takes priority.
+                if phase == .interacting || phase == .tracking {restoring=false}
+                if phase == .idle && !restoring {save(current)}
+            }
+            .task {
+                if initialOffset>0 {
+                    await Task.yield()
+                    guard !Task.isCancelled,restoring else{return}
+                    scroll.scrollTo(y:initialOffset)
+                    try? await Task.sleep(for:.milliseconds(100))
+                }
+                guard !Task.isCancelled else{return}
+                restoring=false
             }
     }
 }
@@ -788,15 +823,24 @@ struct PassiveHome: View {
     @ObservedObject var store:PassiveStore
     @Environment(\.colorScheme) private var scheme
     let autoRefresh:Bool
-    @PassiveState private var selected:String?
-    init(store:PassiveStore, initialProject:String?=nil, autoRefresh:Bool=true) { self.store=store; self.autoRefresh=autoRefresh; self._selected=PassiveState(wrappedValue:initialProject) }
+    @PassiveState private var projectTabs:ProjectTabState
+    private var selected:String? {projectTabs.selected}
+    init(store:PassiveStore, initialProject:String?=nil, autoRefresh:Bool=true) { self.store=store; self.autoRefresh=autoRefresh; self._projectTabs=PassiveState(wrappedValue:ProjectTabState(initial:initialProject)) }
     private enum HomeTab:String,CaseIterable {case projects="Projects",recent="Recent activity",favourites="Favourites",review="Review"}
     @PassiveState private var tab:HomeTab = .projects
     @PassiveState private var recentFilter="All"
-    @PassiveState private var changesExpanded=false
+    private enum FileDisplayMode:String,CaseIterable {case list="List",gallery="Gallery"}
+    @PassiveState private var recentMode:FileDisplayMode = .list
+    @PassiveState private var projectMediaModes:[String:FileDisplayMode] = [:]
+    @PassiveState private var reviewProjectID:String?
+    private var changesExpanded:Bool {
+        get {selected.map{projectTabs.expanded.contains($0)} ?? false}
+        nonmutating set {if let selected {projectTabs.setChanges(newValue,for:selected)}}
+    }
     @PassiveState private var previewProjectID:String?
     @PassiveState private var previewQuery=""
     @PassiveState private var previewChangeEntry=false
+    @PassiveState private var previewMaximised=false
     @PassiveState private var buildDetail:LocalFile?
     @PassiveState private var document:LocalFile?
     @PassiveState private var gallery:MediaSession?
@@ -814,13 +858,13 @@ struct PassiveHome: View {
     }
     private func closePreview() {
         if gallery != nil {Task{await ThumbnailLoader.gallery.purge()}}
-        document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery="";previewChangeEntry=false
+        document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery="";previewChangeEntry=false;previewMaximised=false
     }
     private func goToProject(_ project:LocalProject,showChanges:Bool=false){
         closePreview()
-        changesExpanded=showChanges
-        selected=project.id
+        projectTabs.open(project.id,showChanges:showChanges)
     }
+    private func togglePreviewMaximised(){previewMaximised.toggle()}
     private var openPreviewProject:(()->Void)? {
         guard let p=previewProject,selected != p.id else{return nil}
         return {goToProject(p)}
@@ -845,7 +889,9 @@ struct PassiveHome: View {
                 header
                 Divider()
                 if let project {
-                    ScrollView { detail(project).id(project.id).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)}
+                    RememberedProjectScroll(initialOffset:projectTabs.offsets[project.id] ?? 0,save:{projectTabs.setOffset($0,for:project.id)}) {
+                        detail(project).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)
+                    }.id(project.id)
                 } else {
                     ScrollView {
                         VStack(alignment:.leading,spacing:14) {
@@ -902,7 +948,10 @@ struct PassiveHome: View {
             }
         }
         .onChange(of:store.projects){_,new in
-            if let selected, !new.contains(where:{$0.id==selected}) {self.selected=nil;closePreview()}
+            let available=Set(new.map(\.id))
+            if let selected,!available.contains(selected) {closePreview()}
+            projectTabs.reconcile(available)
+            projectMediaModes=projectMediaModes.filter{available.contains($0.key)}
             if let previewProjectID,!new.contains(where:{$0.id==previewProjectID}) {closePreview()}
         }
         .overlay {
@@ -910,8 +959,8 @@ struct PassiveHome: View {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
-                        ResizablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette){
-                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry)
+                        MaximisablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette,maximised:previewMaximised){
+                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry,maximised:previewMaximised,toggleMaximise:togglePreviewMaximised)
                         }
                     }
                 }
@@ -919,13 +968,12 @@ struct PassiveHome: View {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
-                        ResizablePreview(container:geometry.size,initial:CGSize(width:620,height:390),minimum:CGSize(width:330,height:240),palette:palette){
+                        MaximisablePreview(container:geometry.size,initial:CGSize(width:620,height:390),minimum:CGSize(width:330,height:240),palette:palette,maximised:previewMaximised){
                             VStack(alignment:.leading,spacing:12){
-                                HStack{
+                                CentredPreviewHeader(maximised:previewMaximised,toggle:togglePreviewMaximised,done:{closePreview()}){
                                     Text("Build details").font(DashboardType.section)
-                                    Spacer(minLength:4)
-                                    if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
-                                    Button("Done"){closePreview()}.keyboardShortcut(.cancelAction)
+                                } actions:{
+                                    if let openPreviewProject {Button("Open project",action:openPreviewProject)}
                                 }
                                 Divider()
                                 ScrollView{
@@ -946,31 +994,17 @@ struct PassiveHome: View {
                 GeometryReader { geometry in
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
-                        ResizablePreview(container:geometry.size,initial:CGSize(width:1100,height:850),minimum:CGSize(width:360,height:300),palette:palette){
+                        MaximisablePreview(container:geometry.size,initial:CGSize(width:1100,height:850),minimum:CGSize(width:360,height:300),palette:palette,maximised:previewMaximised){
                         VStack(spacing:10){
-                            ViewThatFits(in:.horizontal){
-                            HStack{
+                            CentredPreviewHeader(maximised:previewMaximised,toggle:togglePreviewMaximised,done:{closePreview()}){
                                 VStack(alignment:.leading,spacing:2) {
                                     Text(session.current.name).font(DashboardType.heading).lineLimit(1)
                                     Text(project.name+" · \(session.index+1) of \(session.items.count) previews").font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
-                                    if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
                                 }
-                                Spacer()
+                            } actions:{
+                                if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
                                 Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}.help("Open in default app")
                                 Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
-                                Button("Done"){closePreview()}
-                            }
-                            VStack(alignment:.leading,spacing:3){
-                                Text(session.current.name).font(DashboardType.heading).lineLimit(1)
-                                Text(project.name+" · \(session.index+1) of \(session.items.count) previews").font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
-                                HStack(spacing:6){
-                                    if let openPreviewProject {Button("Open project",action:openPreviewProject)}
-                                    Spacer(minLength:2)
-                                    Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}
-                                    Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
-                                    Button("Done"){closePreview()}
-                                }.controlSize(.small)
-                            }
                             }
                             HStack(spacing:6) {
                                 Button{advanceGallery(-1)}label:{
@@ -1008,7 +1042,7 @@ struct PassiveHome: View {
                 let sideWidth=max(0,(geometry.size.width-clockWidth-18)/2)
                 HStack(spacing:9){
                     HStack(spacing:6){
-                        if project != nil {Button{selected=nil} label:{Image(systemName:"chevron.left")}.help("All projects")}
+                        if project != nil {Button{closePreview();projectTabs.home()} label:{Image(systemName:"chevron.left")}.help("All projects").accessibilityLabel("All projects")}
                         VStack(alignment:.leading,spacing:2){
                             ViewThatFits(in:.horizontal) {
                                 Text("Studio Dashboard").font(.system(size:22,weight:.bold,design:.rounded)).fixedSize(horizontal:true,vertical:false)
@@ -1038,6 +1072,7 @@ struct PassiveHome: View {
                         .frame(width:sideWidth,alignment:.trailing)
                 }.frame(maxHeight:.infinity)
             }.frame(height:43)
+            if !projectTabs.ids.isEmpty {projectTabStrip}
             if project == nil {
                 HStack(spacing:8) {
                     Image(systemName:"magnifyingglass").foregroundStyle(palette.muted)
@@ -1050,6 +1085,54 @@ struct PassiveHome: View {
                 }
             }
         }.padding(13)
+    }
+
+    // One lightweight tab strip over the shared store. Back returns home without
+    // closing a tab; the x closes only that tab and releases its saved state.
+    private var projectTabStrip:some View {
+        HStack(spacing:6) {
+            Button {
+                closePreview();projectTabs.home()
+            } label:{
+                Label("Home",systemImage:"house").font(DashboardType.caption.weight(.medium))
+                    .padding(.horizontal,9).frame(height:29)
+                    .foregroundStyle(palette.text)
+                    .background(selected == nil ? palette.text.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:6))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityAddTraits(selected == nil ? [.isSelected]:[]).help("Return to the main dashboard")
+            Divider().frame(height:22)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(spacing:5) {
+                        ForEach(projectTabs.ids,id:\.self){id in
+                            if let p=store.projects.first(where:{$0.id==id}) {
+                                HStack(spacing:4) {
+                                    Button {goToProject(p)} label:{
+                                        Label(p.name,systemImage:"folder").font(DashboardType.caption.weight(selected == id ? .semibold:.medium))
+                                            .lineLimit(1).frame(maxWidth:180,alignment:.leading)
+                                            .padding(.leading,8).frame(height:29).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).accessibilityLabel("Switch to "+p.name)
+                                        .accessibilityAddTraits(selected == id ? [.isSelected]:[]).help(p.name)
+                                    Button {
+                                        if selected==id {closePreview()}
+                                        projectTabs.close(id);projectMediaModes.removeValue(forKey:id)
+                                    } label:{
+                                        Image(systemName:"xmark").font(.system(size:10,weight:.semibold)).foregroundStyle(palette.muted)
+                                            .frame(width:24,height:29).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).accessibilityLabel("Close "+p.name+" tab").help("Close tab")
+                                }.background(selected == id ? palette.text.opacity(0.14):palette.paper.opacity(0.7),in:RoundedRectangle(cornerRadius:6))
+                                    .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected == id ? palette.green.opacity(0.65):palette.line))
+                                    .id(id)
+                            }
+                        }
+                    }.padding(.vertical,1)
+                }.scrollIndicators(.hidden)
+                    .onChange(of:selected){_,id in if let id {reader.scrollTo(id,anchor:.trailing)}}
+                    .onAppear{if let selected {reader.scrollTo(selected,anchor:.trailing)}}
+            }
+        }.padding(4).background(palette.card,in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(palette.line))
+            .accessibilityElement(children:.contain).accessibilityLabel("Open projects")
     }
 
     private var projectSourcesMenu:some View {
@@ -1234,29 +1317,107 @@ struct PassiveHome: View {
         }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
             .overlay(alignment:.trailing){if allowUnpin {star(entry.file.id,name:entry.file.name).padding(14)}}
     }
+    private func fileModePicker(_ label:String,selection:Binding<FileDisplayMode>)->some View {
+        Picker(label,selection:selection){
+            Label("List",systemImage:"list.bullet").tag(FileDisplayMode.list)
+            Label("Gallery",systemImage:"square.grid.2x2").tag(FileDisplayMode.gallery)
+        }.pickerStyle(.segmented).labelsHidden().frame(width:180)
+            .accessibilityLabel(label).help("Switch between compact list and visual gallery")
+    }
+    private func compactEntryRow(_ entry:RecentFile,showProject:Bool=true)->some View {
+        Button{openEntry(entry)}label:{
+            HStack(spacing:10){
+                Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:23)
+                VStack(alignment:.leading,spacing:3){
+                    Text(entry.file.name).font(DashboardType.subheading).lineLimit(1)
+                    Text((showProject ? entry.projectName+" · "+entry.kind.rawValue+" · " : "")+entry.file.modified.formatted(date:.abbreviated,time:.shortened))
+                        .font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(2)
+                    if entry.kind == .build {
+                        Label(store.reviewState(entry.file).rawValue,systemImage:store.reviewState(entry.file).symbol)
+                            .font(DashboardType.caption).foregroundStyle(store.reviewState(entry.file) == .tested ? palette.green:palette.muted)
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+                Image(systemName:"chevron.right").font(.caption).foregroundStyle(palette.muted)
+            }.padding(.horizontal,10).padding(.vertical,8)
+                .background(palette.paper,in:RoundedRectangle(cornerRadius:8))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
+            .help(entry.file.name)
+    }
+    private func recentGalleryCard(_ entry:RecentFile)->some View {
+        Button{openEntry(entry)}label:{
+            VStack(alignment:.leading,spacing:6){
+                Group{
+                    if entry.kind == .media,let p=store.projects.first(where:{$0.id==entry.projectID}) {
+                        PassiveThumbnail(file:entry.file,root:p.root,size:450)
+                    }else{
+                        Image(systemName:entry.kind.symbol).font(.system(size:34,weight:.regular)).foregroundStyle(palette.green)
+                            .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    }
+                }.frame(height:112).background(palette.paper,in:RoundedRectangle(cornerRadius:8))
+                    .clipShape(RoundedRectangle(cornerRadius:8)).accessibilityHidden(true)
+                Text(entry.file.name).font(DashboardType.subheading).lineLimit(2,reservesSpace:true)
+                Text(entry.projectName+" · "+entry.kind.rawValue).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
+                Text(entry.file.modified.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.small).foregroundStyle(palette.muted).lineLimit(1)
+                if entry.kind == .build {
+                    Label(store.reviewState(entry.file).rawValue,systemImage:store.reviewState(entry.file).symbol)
+                        .font(DashboardType.caption).foregroundStyle(store.reviewState(entry.file) == .tested ? palette.green:palette.muted)
+                }else{
+                    Text(" ").font(DashboardType.caption).accessibilityHidden(true)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+                .contentShape(RoundedRectangle(cornerRadius:14))
+        }.buttonStyle(.plain).accessibilityLabel(entry.file.name+" in "+entry.projectName)
+            .help(entry.file.name)
+    }
     var recentView:some View {
         VStack(alignment:.leading,spacing:12){
-            Text("Recent activity").font(DashboardType.section)
+            HStack {
+                Text("Recent activity").font(DashboardType.section)
+                Spacer(minLength:4)
+                fileModePicker("Recent activity view",selection:$recentMode)
+            }
             Text("Latest file changes across your projects. Based on saved file timestamps, not agent activity or a historical log.").font(DashboardType.body).foregroundStyle(palette.muted)
             Picker("Filter",selection:$recentFilter){
                 ForEach(["All","Documents","Builds","Media"],id:\.self){Text($0).tag($0)}
             }.pickerStyle(.segmented).labelsHidden()
             if visibleRecent.isEmpty {ContentUnavailableView("No matching activity",systemImage:"clock")}
-            LazyVStack(spacing:8){
-                // Metadata is already cached; the lazy stack creates rows and starts thumbnails as needed.
-                ForEach(visibleRecent){entry in entryRow(entry,thumbnail:true)}
+            if recentMode == .list {
+                // Compact rows are metadata-only; visual thumbnails are loaded on demand in Gallery.
+                LazyVStack(spacing:5){
+                    ForEach(visibleRecent){entry in compactEntryRow(entry)}
+                }
+            }else{
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:170),spacing:12)],spacing:12){
+                    ForEach(visibleRecent){entry in recentGalleryCard(entry)}
+                }
             }
         }
     }
 
     var reviewView:some View {
-        let queue=store.reviewQueue
+        let all=store.reviewQueue
+        let available=store.projects
+        let active=available.contains(where:{$0.id==reviewProjectID}) ? reviewProjectID : nil
+        let queue=all.filter{active==nil || $0.projectID==active}
+        let counts=Dictionary(grouping:all,by:\.projectID).mapValues(\.count)
         let ids=queue.map(\.projectID).reduce(into:[String]()){if !$0.contains($1){$0.append($1)}}
         return VStack(alignment:.leading,spacing:12){
             Text("Build review queue").font(DashboardType.section)
             Text("Builds not marked tested, or changed since your last test. Only your explicit test marks clear this list.").foregroundStyle(palette.muted)
+            HStack(spacing:8){
+                Picker("Project",selection:Binding<String?>(get:{active},set:{reviewProjectID=$0})){
+                    Text("All projects (\(all.count))").tag(String?.none)
+                    ForEach(available){p in
+                        Text(p.name+" (\(counts[p.id,default:0]))").tag(Optional(p.id))
+                    }
+                }.pickerStyle(.menu).frame(maxWidth:290)
+                    .accessibilityLabel("Review project filter")
+                Spacer(minLength:4)
+                Text("\(queue.count) awaiting review").font(DashboardType.caption).foregroundStyle(palette.muted)
+            }
             if queue.isEmpty {
-                ContentUnavailableView("No builds awaiting review",systemImage:"checkmark.circle",description:Text("All currently discovered builds have been marked tested."))
+                ContentUnavailableView("No builds awaiting review",systemImage:"checkmark.circle",description:Text(active == nil ? "All currently discovered builds have been marked tested." : "No builds in this project are awaiting review."))
             }
             ForEach(ids,id:\.self){id in
                 if let p=store.projects.first(where:{$0.id==id}) {
@@ -1278,6 +1439,10 @@ struct PassiveHome: View {
                     }.padding(12).background(palette.card,in:RoundedRectangle(cornerRadius:14)).overlay(RoundedRectangle(cornerRadius:14).strokeBorder(palette.line))
                 }
             }
+        }.onChange(of:available.map(\.id)){_,ids in
+            if let reviewProjectID,!ids.contains(reviewProjectID){self.reviewProjectID=nil}
+        }.onAppear{
+            if let reviewProjectID,!available.contains(where:{$0.id==reviewProjectID}){self.reviewProjectID=nil}
         }
     }
     var favouritesView:some View {
@@ -1404,18 +1569,36 @@ struct PassiveHome: View {
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
             VStack(alignment:.leading,spacing:10){
-                Label("Recent media & previews",systemImage:"photo.on.rectangle").font(DashboardType.heading)
+                ViewThatFits(in:.horizontal){
+                    HStack{
+                        Label("Recent media & previews",systemImage:"photo.on.rectangle").font(DashboardType.heading).fixedSize(horizontal:true,vertical:false)
+                        Spacer(minLength:4)
+                        fileModePicker("Project media view",selection:Binding(get:{projectMediaModes[p.id] ?? .gallery},set:{projectMediaModes[p.id]=$0}))
+                    }
+                    VStack(alignment:.leading,spacing:6){
+                        Label("Recent media & previews",systemImage:"photo.on.rectangle").font(DashboardType.heading)
+                        fileModePicker("Project media view",selection:Binding(get:{projectMediaModes[p.id] ?? .gallery},set:{projectMediaModes[p.id]=$0}))
+                    }
+                }
                 if p.media.isEmpty{Text("No previews found in standard preview folders.").foregroundStyle(palette.muted)}
-                LazyVGrid(columns:[GridItem(.adaptive(minimum:140),spacing:10)],spacing:12){
-                    ForEach(p.media){file in
-                        Button {
-                            gallery=MediaSession(media:p.media,selected:file)
-                        }label:{
-                            VStack(alignment:.leading,spacing:4){
-                                PassiveThumbnail(file:file,root:p.root,size:450).frame(height:95).background(palette.paper,in:RoundedRectangle(cornerRadius:8)).clipShape(RoundedRectangle(cornerRadius:8))
-                                Text(file.name).font(DashboardType.caption).lineLimit(1)
-                            }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain).help(file.url.lastPathComponent)
+                if projectMediaModes[p.id] == .list {
+                    LazyVStack(spacing:5){
+                        ForEach(p.media){file in
+                            compactEntryRow(RecentFile(projectID:p.id,projectName:p.name,file:file,kind:.media),showProject:false)
+                        }
+                    }
+                }else{
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:140),spacing:10)],spacing:12){
+                        ForEach(p.media){file in
+                            Button {
+                                gallery=MediaSession(media:p.media,selected:file)
+                            }label:{
+                                VStack(alignment:.leading,spacing:4){
+                                    PassiveThumbnail(file:file,root:p.root,size:450).frame(height:95).background(palette.paper,in:RoundedRectangle(cornerRadius:8)).clipShape(RoundedRectangle(cornerRadius:8))
+                                    Text(file.name).font(DashboardType.caption).lineLimit(1)
+                                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).help(file.url.lastPathComponent)
+                        }
                     }
                 }
             }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
