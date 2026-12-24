@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.0 — vertical workspace, session restoration and Settings
+
+- Native vertical icon rail with hover expansion/pin, drag reordering, adjacent wheel navigation, middle-click closure and keyboard shortcuts; the Home tab remains fixed.
+- Local project icons, optional custom images, deterministic fallback badges, cache freshness and opaque initial rail appearance.
+- Restore open tabs, their order, active selection, scroll positions, expanded changes and per-project media mode on launch; inactive pages stay unmounted, and new tabs start at the top.
+- Single native Settings window (General, Appearance, Projects) for startup restoration, optional smooth physical wheel scrolling, theme, rail pin and project discovery.
+- Closeable Help tab with numbered, scroll-aware chapter navigation; floating Go to top button on long pages. Trackpad scrolling and Reduce Motion remain native.
+- Consolidated project-folder management in Settings; all prior discovery, search, read-only previews, review and Git comparison features remain.
+- Universal build and isolated regression tests; fictional examples and documentation updated.
+
 ## 0.19.7 — project tabs and flexible browsing
 
 - Open multiple project tabs with individual scroll positions, expanded changes and media layout; inactive pages unload and share one scanner/store.

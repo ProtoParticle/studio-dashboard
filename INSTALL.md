@@ -8,7 +8,7 @@ Studio Dashboard is a native, read-only Mac app. It does not require a ChatGPT s
 | --- | --- |
 | Operating system | macOS 15 (Sequoia) or later is the compiled minimum. The current release was runtime-tested on Apple Silicon with macOS 27; older OS versions are not independently verified yet. |
 | Hardware | Apple Silicon (arm64) or Intel (x86_64). The preview ZIP contains both native slices; Intel has been compiled and signature-checked but not runtime-tested. |
-| Disk space | The app bundle is approximately 11 MB when extracted. Large searched document collections can use disposable temporary SQLite storage while the app runs; space depends on indexed text. Building from source needs extra compiler/SDK space and a temporary Swift module cache. |
+| Disk space | The app bundle is under 20 MB when extracted. Large searched document collections can use disposable temporary SQLite storage while the app runs; space depends on indexed text. Building from source needs extra compiler/SDK space and a temporary Swift module cache. |
 | Build tools (source installation only) | A compatible macOS SDK and Swift compiler from Apple Command Line Tools or Xcode (Swift 6 or newer). The actual release was built with Xcode 27.3. A Git client is useful but not required if downloading source as a ZIP. |
 | Permissions | Ordinary access to the user's chosen project folders. macOS may prompt when projects are in privacy-protected locations. No Full Disk Access or administrator privileges are required by the app. |
 
@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.19.7-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.20.0-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -58,9 +58,9 @@ A matching checksum verifies that the download matches the published bytes, not 
 ## First launch and project discovery
 
 - **Projects:** choose whichever discovery sources work with your existing folder structure. Codex local projects are discovered automatically when enabled; `~/Projects` is a default collection only if that folder exists. There is no requirement to use or create it.
-- Use **Project folders → Add project folder…** for an individual project directory stored anywhere else.
-- Use **Project folders → Add project collection…** for a folder containing multiple projects, such as `~/Development` or a dedicated folder on an external drive. Each immediate subfolder is discovered, including new folders created later. You can select multiple collections. Nested source folders are not discovered recursively.
-- Use **Remove project collection** or **Remove project folder** to stop discovering a source; this never deletes any files. If a project is also registered through another source, it remains visible. A disconnected collection is remembered and will reappear automatically when available.
+- Use **Settings → Projects → Add project folder…** for an individual project directory stored anywhere else.
+- Use **Settings → Projects → Add project collection…** for a folder containing multiple projects, such as `~/Development` or a dedicated folder on an external drive. Each immediate subfolder is discovered, including new folders created later. You can select multiple collections. Nested source folders are not discovered recursively.
+- Use the remove button beside a folder or collection in **Settings → Projects** to stop discovering a source; this never deletes any files. If a project is also registered through another source, it remains visible. A disconnected collection is remembered and will reappear automatically when available.
 - Disable **Discover Codex projects** at any time to keep just regular folder discovery. Missing folders are skipped. The directory list is checked about every eight seconds while the window is open.
 - If the registry is missing or an update changes its private schema, ordinary folder and collection discovery still works. This is not a cloud-project viewer or a tracker of live agent sessions.
 
@@ -77,11 +77,11 @@ Click a green new/changed badge to open the project's expanded change list. Norm
 
 Choose **Maximise** at the centre of any document, build or media preview header to fill the window, or **Restore** to return to its default size. Text reflows and media retains its aspect ratio. Use Done or Escape to return to the same list; reopening starts at its default size.
 
-Project tabs stay open when you return Home. Switch between them to resume your scroll position, expanded changes and media layout. Close a tab to release its state. Recent activity and project media provide compact List and visual Gallery modes. Review offers a project filter; the global badge always shows the total.
+Project tabs stay open when you return Home. Hover over the vertical icon rail to expand, pin the rail to keep it open, drag tabs to rearrange, wheel over the rail to switch, or middle-click to close. Each open project retains its scroll position, expanded changes and media layout. Tabs, their order and active selection restore automatically across relaunch by default. Close a tab to release its state; reopening starts at the top. The floating up-arrow on long pages goes to the top. Press Command–comma for Settings to change restoration, smooth mouse-wheel scrolling, appearance, rail behavior or discovery. The fixed question-mark button opens a browsable Help tab. Recent activity and project media provide compact List and visual Gallery modes. Review offers a project filter; the global badge always shows the total.
 
 ## Upgrading
 
-Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app locally if you want a binary rollback. The early superseded preview downloads were retired; their original source versions remain as Git tags. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections, change acknowledgement snapshots and appearance.
+Quit Studio Dashboard. For a source upgrade, get the new source and run `sh build.sh`, then replace the old app bundle using Finder after verifying the new build. Do not replace it while it is running. Keep the previous app locally if you want a binary rollback. The early superseded preview downloads were retired; their original source versions remain as Git tags. Standard per-app macOS preferences preserve your pinned files, review markers, folder and collection selections, change acknowledgement snapshots, appearance, custom icons, open tab state and Settings choices.
 
 The `install.sh` convenience script is intentionally a first-install tool: it refuses to replace existing bundles. This avoids silently overwriting a working app.
 
@@ -91,7 +91,7 @@ Quit the app and move its app bundle to Trash. Your project files stay untouched
 
 ## Troubleshooting
 
-- **No projects:** check that the actual folders still exist; add a project manually using Project folders.
+- **No projects:** check that the actual folders still exist; add a project manually in Settings → Projects.
 - **Missing documents, builds or media:** check the recognised names and directories in the README. Arbitrary source files, hidden files, symlinks, rollback folders and cloud-only workspaces are intentionally omitted.
 - **No recognised Codex registry:** use ordinary folder discovery or add folders manually. The registry format is not a stable public API.
 - **Cannot access a selected folder:** macOS may need permission for the ordinary folder you chose; use a folder you can access. Do not broaden access to unrelated files.

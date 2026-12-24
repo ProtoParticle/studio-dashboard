@@ -14,7 +14,9 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 - On-demand Git document comparisons with added and removed lines, counts, context, and previous/next change navigation.
 - Adaptive, on-demand search with optional history, in-document Find, match counts and navigation. Small collections stay in memory; large collections switch to a temporary local disk index.
 - Full-tile click targets, centred Maximise / Restore for document/build/media previews, image galleries, video/audio playback, Quick Look, favourites and tested-build review markers.
-- Closable project tabs with retained scroll position and media view; compact List or visual Gallery in Recent activity and project media; project filtering in Review.
+- Vertical project tabs with local favicons, hover-expand or pin, drag reorder, wheel switching and middle-click closure. Restore open tabs, their order, active tab and scroll positions when relaunching; inactive content loads on demand.
+- Native Settings (Command–comma), comprehensive Help tab, and a floating Go to top button on long pages. Smooth physical mouse-wheel scrolling is optional; trackpad gestures remain native.
+- Compact List or visual Gallery in Recent activity and project media; project filtering in Review.
 - Light, Dark and system appearance. No model calls, telemetry, accounts, background daemon, agent skills or custom project instructions.
 
 ## Screenshots
@@ -29,7 +31,11 @@ A native, local-first macOS project browser by ProtoParticle. See your project d
 
 ![Git comparison of a fictional document with colour-coded additions, removals and change navigation](docs/screenshots/07-git-diff.png)
 
-![Three open project tabs with individual scroll position and compact media list](docs/screenshots/08-project-tabs.png)
+![Three open vertical project tabs with distinct icons and compact media list](docs/screenshots/08-project-tabs.png)
+
+| Help and navigation | Native Settings |
+| --- | --- |
+| ![Help tab with numbered side chapters](docs/screenshots/09-help.png) | ![Native General Settings startup and scrolling controls](docs/screenshots/10-settings.png) |
 
 ## Quick start
 
@@ -45,13 +51,13 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.19.7) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.20.0) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
 ## Where your projects can live
 
-**There is no required project directory.** Open **Projects → Project folders** and choose the discovery sources that suit your setup:
+**There is no required project directory.** Open **Studio Dashboard → Settings → Projects** and choose the discovery sources that suit your setup:
 
 | Source | What appears |
 | --- | --- |
@@ -107,9 +113,17 @@ This is a Git comparison, not an exact diff from the last acknowledgement. New d
 
 Click anywhere inside a project card or file row to open it, including empty padding. Stars, change badges and explicit controls keep their own actions. File previews do not take you away from your current list. Use the centred **Maximise** button to fill the Dashboard window and **Restore** to return to the default size. Text reflows and scrolls, images and video preserve their aspect ratios, and closing a preview resets its size.
 
-Opening a project creates or selects its tab. Use Home to return to the main view and the close button to release a tab. Each project remembers its scroll position, expanded changes and media view during the session. Inactive project pages are unmounted, so tabs do not duplicate the scanner or retain whole galleries.
+Opening a project creates or selects its tab in the vertical icon rail. Home stays fixed; hover to expand the rail or pin it open. Drag tabs to reorder, scroll over the rail to switch adjacent tabs, and middle-click or use the close button to close. Control–Tab / Control–Shift–Tab cycle tabs; Command–1 returns Home; Command–W closes a selected tab. Projects can use a local favicon or application icon, an initials badge (or category icon), or an optional custom image chosen by right-clicking a card or project icon.
+
+By default, open tabs, dragged order, active tab, scroll positions, expanded changes and per-project media mode are restored on relaunch, skipping missing projects. Fresh or previously closed tabs start at the top. Inactive pages are unmounted, so tabs do not duplicate the scanner or retain galleries. Long pages show a floating **Go to top** arrow after substantial scrolling.
 
 Switch **List / Gallery** in Recent activity and in project media. List is compact and metadata-only; Gallery loads visible thumbnails progressively. The Review project filter shows counts by project without changing the global amber badge.
+
+### Settings and Help
+
+Open **Studio Dashboard → Settings** or press **Command–comma**. General controls restoring the previous session on launch and smooth physical mouse-wheel scrolling (native trackpad gestures are unchanged). Appearance chooses Auto (System), Light or Dark and the Auto-expand/Pinned rail mode; the window controls stay synchronized. Projects manages discovery without modifying project files. Turning off session restoration starts at Home rather than restoring tabs, without removing favourites or tested marks.
+
+Click the fixed **?** at the bottom of the tab rail to open the closeable Help tab. The numbered left chapter list shows your current section and jumps there quickly; Overview and Go to top return to the top. Reduce Motion is respected.
 
 The app itself has no automatic software updater; the current tested preview is available through the [GitHub releases page](https://github.com/ProtoParticle/studio-dashboard/releases). Superseded early public preview downloads were retired; their source versions remain available via the [Git tags](https://github.com/ProtoParticle/studio-dashboard/tags) and [changelog](CHANGELOG.md). See [upgrading](INSTALL.md#upgrading).
 
@@ -119,6 +133,6 @@ See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Only local app prefer
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing, tab state and scroll-position storage, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing, persisted tab state and scroll-position storage, settings compatibility and category icon fallback, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.

@@ -16,23 +16,117 @@ enum PreviewSizing {
     }
 }
 
-/// Session-only navigation. Tabs retain small view state, never mounted project views or decoded media.
+/// Tabs retain small local view state, never mounted project views or decoded media.
+/// Curve for a physical mouse's discrete wheel notches. Continuous trackpad
+/// gestures stay native. An ease-out starts promptly and settles in 170 ms.
+enum DashboardContentScrollCurve {
+    static let duration:Double=0.17
+    static func showTopButton(offset:CGFloat)->Bool {offset.isFinite && offset>=450}
+    static func distance(delta:CGFloat,line:CGFloat,viewport:CGFloat)->CGFloat {
+        let amount=delta*max(36,line)
+        let limit=max(40,viewport*0.9)
+        return min(limit,max(-limit,amount))
+    }
+    static func position(from:CGFloat,to:CGFloat,progress:Double)->CGFloat {
+        let t=min(1,max(0,progress))
+        return from+(to-from)*CGFloat(1-pow(1-t,3))
+    }
+}
+struct DashboardWheelStepper {
+    private var accumulated:CGFloat=0
+    private var lastStep:TimeInterval = -.infinity
+    mutating func step(delta:CGFloat,precise:Bool,momentum:Bool,begin:Bool,end:Bool,time:TimeInterval)->Int? {
+        if momentum {return nil}
+        if begin {accumulated=0;lastStep = -.infinity}
+        if end {accumulated=0;return nil}
+        guard delta.isFinite,delta != 0 else{return nil}
+        if !precise {accumulated=0;return delta<0 ? 1:-1}
+        if accumulated*delta<0 {accumulated=0}
+        accumulated += delta
+        guard abs(accumulated)>=26,time-lastStep>=0.14 else{return nil}
+        let direction=accumulated<0 ? 1:-1
+        accumulated=0;lastStep=time
+        return direction
+    }
+}
+/// A separate, versioned preference stores only tab identity and view coordinates.
+struct DashboardTabSession:Codable,Equatable {
+    static let key="PassiveDashboard.tabs.v1"
+    static let helpID="dashboard-help"
+    var ids:[String]=[]
+    var selected:String?
+    var offsets:[String:CGFloat]=[:]
+    var expanded:Set<String>=[]
+    var homeOffsets:[String:CGFloat]=[:]
+    var homeSection="Projects"
+    var railPinned=false
+    var mediaModes:[String:String]=[:]
+    static func load(_ defaults:UserDefaults = .standard)->Self {
+        guard let data=defaults.data(forKey:key),data.count<=1_000_000,
+              let decoded=try? JSONDecoder().decode(Self.self,from:data) else{return Self()}
+        return decoded
+    }
+    static func launch(restoring:Bool,_ defaults:UserDefaults = .standard)->Self {
+        restoring ? load(defaults):Self()
+    }
+    func save(_ defaults:UserDefaults = .standard) {
+        if let data=try? JSONEncoder().encode(self),data.count<=1_000_000 {defaults.set(data,forKey:Self.key)}
+    }
+}
+/// A restrained semantic fallback for familiar categories when no local icon
+/// exists. Name tokens only (not user paths, registry content, or an AI model).
+enum DashboardProjectIconKind:Equatable {
+    case farm,initials
+    static func kind(for title:String)->Self {
+        let words=Set(title.lowercased().split(whereSeparator:{!$0.isLetter && !$0.isNumber}).map(String.init))
+        return words.isDisjoint(with:["farm","farms","farming","farmyard","ranch","agriculture","homestead"]) ? .initials:.farm
+    }
+}
 struct ProjectTabState {
     private(set) var ids:[String] = []
     private(set) var selected:String?
-    private final class ScrollMemory {var values:[String:CGFloat]=[:]}
+    private final class ScrollMemory {var values:[String:CGFloat]=[:];var home:[String:CGFloat]=[:]}
     private let memory=ScrollMemory()
     var offsets:[String:CGFloat] {memory.values}
+    var homeOffsets:[String:CGFloat] {memory.home}
     private(set) var expanded:Set<String> = []
     init(initial:String?=nil) {
         if let initial {open(initial)}
     }
+    init(restoring session:DashboardTabSession) {
+        // Preserve order, reject malformed/duplicate keys, clamp invalid coordinates.
+        var seen=Set<String>()
+        ids=session.ids.filter{ !$0.isEmpty && ($0==DashboardTabSession.helpID || $0.hasPrefix("/")) && seen.insert($0).inserted }
+        selected=session.selected.flatMap{ids.contains($0) ? $0:nil}
+        for id in ids {if let offset=session.offsets[id] {setOffset(offset,for:id)}}
+        expanded=session.expanded.intersection(ids)
+        for (key,offset) in session.homeOffsets {setHomeOffset(offset,for:key)}
+    }
+    func snapshot(homeSection:String,railPinned:Bool,mediaModes:[String:String])->DashboardTabSession {
+        DashboardTabSession(ids:ids,selected:selected,offsets:offsets,expanded:expanded,homeOffsets:homeOffsets,
+                            homeSection:homeSection,railPinned:railPinned,mediaModes:mediaModes.filter{ids.contains($0.key)})
+    }
     mutating func open(_ id:String,showChanges:Bool=false) {
-        if !ids.contains(id) {ids.append(id)}
+        if !ids.contains(id) {ids.append(id);memory.values.removeValue(forKey:id)}
         selected=id
         if showChanges {expanded.insert(id)}
     }
     mutating func home(){selected=nil}
+    /// Insert at the indicated boundary of the original project list. Home is not in ids.
+    mutating func reorder(_ id:String,before boundary:Int) {
+        guard let source=ids.firstIndex(of:id),boundary>=0,boundary<=ids.count else{return}
+        let destination=boundary-(source<boundary ? 1:0)
+        guard destination != source else{return}
+        ids.remove(at:source)
+        ids.insert(id,at:destination)
+    }
+    /// Outer nil: at edge/no move. Inner nil: select permanent Home.
+    func wheelDestination(_ step:Int)->String?? {
+        let index=selected.flatMap{ids.firstIndex(of:$0)}.map{$0+1} ?? 0
+        let next=max(0,min(ids.count,index+step))
+        guard next != index else{return nil}
+        return .some(next==0 ? nil:ids[next-1])
+    }
     mutating func close(_ id:String) {
         guard let index=ids.firstIndex(of:id) else{return}
         ids.remove(at:index)
@@ -40,10 +134,15 @@ struct ProjectTabState {
         if selected==id {selected=ids.isEmpty ? nil:ids[min(index,ids.count-1)]}
     }
     mutating func reconcile(_ available:Set<String>) {
-        for id in ids where !available.contains(id) {close(id)}
+        // Help is a local utility tab, not a project discovered on disk.
+        for id in ids where id != DashboardTabSession.helpID && !available.contains(id) {close(id)}
     }
     func setOffset(_ offset:CGFloat,for id:String) {
         if ids.contains(id),offset.isFinite {memory.values[id]=max(0,offset)}
+    }
+    func setHomeOffset(_ offset:CGFloat,for section:String) {
+        guard ["Projects","Recent activity","Favourites","Review"].contains(section),offset.isFinite else{return}
+        memory.home[section]=max(0,offset)
     }
     mutating func setChanges(_ open:Bool,for id:String) {
         guard ids.contains(id) else{return}
@@ -112,6 +211,13 @@ struct DashboardPreferences: Codable, Equatable {
     var discoverCodex:Bool? = nil
     var customProjectPaths:[String]? = nil
     var projectCollectionPaths:[String]? = nil
+    // Optional so all previous app preference payloads decode unchanged.
+    var restoreSessionOnLaunch:Bool? = nil
+    var smoothMouseWheel:Bool? = nil
+    var pinTabRail:Bool? = nil
+    var restoresSession:Bool {restoreSessionOnLaunch ?? true}
+    var smoothWheelEnabled:Bool {smoothMouseWheel ?? true}
+    func resolvedRailPinned(legacy:Bool)->Bool {pinTabRail ?? legacy}
     mutating func initializeVisits(_ projects:[LocalProject],at date:Date=Date()) {
         guard visits==nil else{return}
         visits=[:]

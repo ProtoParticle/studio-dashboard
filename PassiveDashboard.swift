@@ -3,6 +3,7 @@ import AppKit
 import ImageIO
 import AVKit
 import Quartz
+import QuartzCore
 import UniformTypeIdentifiers
 typealias PassiveState<Value> = SwiftUI.State<Value>
 
@@ -36,7 +37,23 @@ extension View {
     @Published var projects=[LocalProject]()
     @Published private(set) var recent=[RecentFile]()
     @Published private(set) var preferences=DashboardPreferences.load()
+    private let legacyRailPinned=DashboardTabSession.load().railPinned
     var theme:DashboardTheme {preferences.theme ?? .auto}
+    var restoresSession:Bool {preferences.restoresSession}
+    var smoothWheelEnabled:Bool {preferences.smoothWheelEnabled}
+    var railPinned:Bool {preferences.resolvedRailPinned(legacy:legacyRailPinned)}
+    func setRestoresSession(_ value:Bool) {
+        guard value != restoresSession else{return}
+        preferences.restoreSessionOnLaunch=value;preferences.save()
+    }
+    func setSmoothWheelEnabled(_ value:Bool) {
+        guard value != smoothWheelEnabled else{return}
+        preferences.smoothMouseWheel=value;preferences.save()
+    }
+    func setRailPinned(_ value:Bool) {
+        guard value != railPinned else{return}
+        preferences.pinTabRail=value;preferences.save()
+    }
     @Published private(set) var systemDark=UserDefaults.standard.string(forKey:"AppleInterfaceStyle") == "Dark"
     var resolvedScheme:ColorScheme {theme.resolvedDark(systemDark:systemDark) ? .dark:.light}
     private var appearanceObservation:NSKeyValueObservation?
@@ -58,6 +75,7 @@ extension View {
         }
     }
     func setTheme(_ theme:DashboardTheme) {
+        guard theme != self.theme else{return}
         preferences.theme=theme;preferences.save();applyAppearance()
     }
     private func startAppearanceObservation() {
@@ -74,6 +92,31 @@ extension View {
         appearanceObservation?.invalidate();appearanceObservation=nil
         if let appearanceNotification {DistributedNotificationCenter.default().removeObserver(appearanceNotification)}
         appearanceNotification=nil
+    }
+    // Small, local-only icon overrides live in the existing app preferences.
+    // Never create files in project folders or ask agents to generate artwork.
+    @Published private(set) var projectIconOverrides = UserDefaults.standard.dictionary(forKey:"projectIcons.v1") as? [String:String] ?? [:]
+    func projectIconOverride(_ id:String)->Data? {
+        guard let encoded=projectIconOverrides[id],encoded.count<512*1024 else{return nil}
+        return Data(base64Encoded:encoded)
+    }
+    func chooseProjectIcon(_ project:LocalProject){
+        let panel=NSOpenPanel()
+        panel.title="Choose an icon for "+project.name
+        panel.message="A small copy is saved in Dashboard preferences; the original stays untouched."
+        panel.canChooseDirectories=false;panel.allowsMultipleSelection=false
+        panel.allowedContentTypes=["png","jpg","jpeg","icns","svg","webp","tiff","ico"].compactMap{UTType(filenameExtension:$0)}
+        guard panel.runModal() == .OK,let url=panel.url else{return}
+        guard let values=try? url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey]),values.isRegularFile==true,(values.fileSize ?? Int.max)<=16*1024*1024,
+              let png=DashboardProjectIcons.smallPNG(url) else {
+            let alert=NSAlert();alert.messageText="Could not use that image";alert.informativeText="Choose a supported local image under 16 MB.";alert.runModal();return
+        }
+        projectIconOverrides[project.id]=png.base64EncodedString()
+        UserDefaults.standard.set(projectIconOverrides,forKey:"projectIcons.v1")
+    }
+    func resetProjectIcon(_ id:String){
+        projectIconOverrides.removeValue(forKey:id)
+        UserDefaults.standard.set(projectIconOverrides,forKey:"projectIcons.v1")
     }
     func isFavourite(_ id:String)->Bool {preferences.favouriteIDs.contains(id)}
     func toggleFavourite(_ id:String){preferences.toggle(id);preferences.save()}
@@ -158,6 +201,7 @@ extension View {
     var customFolders:[String] {preferences.customProjectPaths ?? []}
     var collectionFolders:[String] {preferences.projectCollectionPaths ?? []}
     func setAutoDiscoverCodex(_ on:Bool) {
+        guard autoDiscoverCodex != on else{return}
         preferences.discoverCodex=on;preferences.save();refresh(git:true)
     }
     func addProjectFolder(collection:Bool=false) {
@@ -785,13 +829,42 @@ private struct MaximisablePreview<Content:View>:View {
 
 /// Only the visible scroll view is mounted. Restore its last measured logical
 /// offset after the lazy content has laid out; updates never touch the filesystem.
+private struct DashboardScrollJump:Equatable {
+    let offset:CGFloat
+    let token=UUID()
+}
 private struct RememberedProjectScroll<Content:View>:View {
     let initialOffset:CGFloat
     let save:(CGFloat)->Void
+    var jump:DashboardScrollJump?=nil
+    var observeOffset:((CGFloat)->Void)?=nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @ViewBuilder let content:()->Content
     @PassiveState private var scroll=ScrollPosition()
     @PassiveState private var restoring=true
     @PassiveState private var current:CGFloat=0
+    @PassiveState private var contentHeight:CGFloat=0
+    private var palette:PassivePalette {PassivePalette(dark:scheme == .dark)}
+    private func goTo(_ offset:CGFloat){
+        restoring=false
+        if reduceMotion {scroll.scrollTo(y:offset)}
+        else {withAnimation(.easeOut(duration:0.15)){scroll.scrollTo(y:offset)}}
+    }
+    private var topButton:some View {
+        Button{goTo(0)}label:{
+            Image(systemName:"arrow.up").font(.system(size:17,weight:.semibold))
+                .foregroundStyle(palette.green)
+                .frame(width:42,height:42)
+                .background(palette.card,in:Circle())
+                .overlay(Circle().strokeBorder(palette.line))
+                .shadow(color:.black.opacity(palette.dark ? 0.25:0.14),radius:5,y:2)
+                .contentShape(Circle())
+        }.buttonStyle(.plain)
+            .help("Go to top")
+            .accessibilityLabel("Go to top")
+            .accessibilityIdentifier("DashboardGoToTop")
+    }
     var body:some View {
         ScrollView {content()}
             .scrollPosition($scroll)
@@ -799,23 +872,790 @@ private struct RememberedProjectScroll<Content:View>:View {
                 max(0,g.contentOffset.y+g.contentInsets.top)
             } action: { _,new in
                 current=new
+                observeOffset?(new)
                 if !restoring {save(new)}
+            }
+            .onScrollGeometryChange(for:CGFloat.self) { $0.contentSize.height } action: { _,new in
+                contentHeight=new
             }
             .onScrollPhaseChange { _,phase in
                 // If someone scrolls immediately, their input takes priority.
                 if phase == .interacting || phase == .tracking {restoring=false}
                 if phase == .idle && !restoring {save(current)}
             }
-            .task {
-                if initialOffset>0 {
-                    await Task.yield()
-                    guard !Task.isCancelled,restoring else{return}
-                    scroll.scrollTo(y:initialOffset)
-                    try? await Task.sleep(for:.milliseconds(100))
-                }
-                guard !Task.isCancelled else{return}
-                restoring=false
+            .onChange(of:jump){_,request in
+                guard let request else{return}
+                goTo(request.offset)
             }
+            .task {
+                guard initialOffset>0 else{restoring=false;return}
+                // A fresh lazy stack has no geometry yet. Restore on its first
+                // layout; retry once if the content grows during the first pass.
+                for _ in 0..<8 {
+                    if contentHeight>0 {break}
+                    try? await Task.sleep(for:.milliseconds(25))
+                    guard !Task.isCancelled,restoring else{return}
+                }
+                guard !Task.isCancelled,restoring else{return}
+                scroll.scrollTo(y:initialOffset)
+                try? await Task.sleep(for:.milliseconds(120))
+                guard !Task.isCancelled,restoring else{return}
+                if abs(current-initialOffset)>2 {scroll.scrollTo(y:initialOffset)}
+                try? await Task.sleep(for:.milliseconds(80))
+                guard !Task.isCancelled,restoring else{return}
+                restoring=false
+                // Preserve a requested offset until a real geometry appears.
+                if contentHeight>0 {save(current)}
+            }
+            // Floating overlay, independent of content layout and the modal preview.
+            .overlay(alignment:.bottomTrailing) {
+                if DashboardContentScrollCurve.showTopButton(offset:current) {
+                    topButton.padding(14)
+                }
+            }
+    }
+}
+
+
+/// Native, local-only Chrome-style project rail. The permanently visible icon lane
+/// reserves 48 points. Hover is an overlay; only explicit pin/unpin reflows content.
+private struct DashboardRailItem:Equatable {
+    let id:String
+    let title:String
+    let iconPath:String?
+    let iconFile:Bool
+    let custom:Data?
+    var iconStamp:String? = nil
+    var iconKey:String {
+        if let custom{return id+"|custom|"+String(custom.hashValue)}
+        return iconPath.map{$0+"|"+(iconStamp ?? "")} ?? id+"|"+title
+    }
+    static var help:Self {Self(id:DashboardTabSession.helpID,title:"Help",iconPath:nil,iconFile:false,custom:nil)}
+    private init(id:String,title:String,iconPath:String?,iconFile:Bool,custom:Data?) {
+        self.id=id;self.title=title;self.iconPath=iconPath;self.iconFile=iconFile;self.custom=custom
+    }
+    init(_ p:LocalProject,custom:Data?=nil) {
+        id=p.id;title=p.name;self.custom=custom
+        if custom != nil {iconPath=nil;iconFile=false;return}
+        // Explicit project artwork, conventional website favicons, or an app
+        // icon named after the project. Never fetch icons on the network.
+        let compact=p.name.filter{$0.isLetter || $0.isNumber}
+        let candidates=["project-icon.png","project-icon.svg","project-icon.icns","project-icon.jpg","ProjectIcon.png","ProjectIcon.icns","ProjectIcon.svg","favicon.ico","favicon.png","favicon.svg","public/favicon.ico","public/favicon.png","public/favicon.svg",compact+".icns","artwork/"+compact+".icns","Artwork/"+compact+".icns"]
+        if let candidate=candidates.map({p.root.appendingPathComponent($0)}).first(where:{url in
+            guard ProjectScanner.safe(url,under:p.root),
+                  let v=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
+                  v.isRegularFile==true,let bytes=v.fileSize,bytes<=4*1024*1024 else{return false}
+            return true
+        }){
+            iconPath=candidate.path;iconFile=true
+            iconStamp=Self.stamp(candidate)
+        } else {
+            // Only use explicit artwork in a real local app, rather than
+            // macOS's generic application document-grid placeholder.
+            let bundleIcon=p.builds.lazy.compactMap{build -> URL? in
+                guard build.url.pathExtension.lowercased()=="app",ProjectScanner.safe(build.url,under:p.root),
+                      let bundle=Bundle(url:build.url),let name=bundle.object(forInfoDictionaryKey:"CFBundleIconFile") as? String,!name.isEmpty,
+                      !name.lowercased().contains("unityplayer"),!name.contains("/"),!name.contains("\\"),
+                      let url=bundle.url(forResource:(name as NSString).deletingPathExtension,withExtension:(name as NSString).pathExtension.isEmpty ? "icns":(name as NSString).pathExtension),
+                      ProjectScanner.safe(url,under:p.root),let bytes=(try? url.resourceValues(forKeys:[.fileSizeKey]))?.fileSize,bytes<=4*1024*1024 else{return nil}
+                return url
+            }.first
+            iconPath=bundleIcon?.path;iconFile=true
+            iconStamp=bundleIcon.map(Self.stamp)
+        }
+    }
+    private static func stamp(_ url:URL)->String {
+        guard let values=try? url.resourceValues(forKeys:[.contentModificationDateKey,.fileSizeKey]) else{return ""}
+        return String(values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0)+"|"+String(values.fileSize ?? 0)
+    }
+}
+@MainActor private enum DashboardProjectIcons {
+    static let cache=NSCache<NSString,NSImage>()
+    static func image(_ item:DashboardRailItem)->NSImage {
+        let key=item.iconKey as NSString
+        if let cached=cache.object(forKey:key){return cached}
+        let image: NSImage
+        if item.id==DashboardTabSession.helpID {image=NSImage(systemSymbolName:"questionmark.circle",accessibilityDescription:"Help")!}
+        else if let custom=item.custom,let decoded=NSImage(data:custom){image=decoded}
+        else if let path=item.iconPath,let png=smallPNG(URL(fileURLWithPath:path)),let decoded=NSImage(data:png){image=decoded}
+        else if DashboardProjectIconKind.kind(for:item.title) == .farm {image=farmBadge()}
+        else{image=monogram(item.title)}
+        cache.countLimit=150;cache.setObject(image,forKey:key)
+        return image
+    }
+    static func smallPNG(_ url:URL)->Data? {
+        let native: NSImage?
+        // Decode a bounded thumbnail for raster formats; NSImage handles small vector/ICNS files.
+        if let source=CGImageSourceCreateWithURL(url as CFURL,[kCGImageSourceShouldCache:false] as CFDictionary),
+           let cg=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceThumbnailMaxPixelSize:128,kCGImageSourceCreateThumbnailWithTransform:true] as CFDictionary){
+            native=NSImage(cgImage:cg,size:NSSize(width:cg.width,height:cg.height))
+        } else {native=NSImage(contentsOf:url)}
+        guard let native,native.size.width>0,native.size.height>0,
+              let rep=NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:96,pixelsHigh:96,bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0),
+              let ctx=NSGraphicsContext(bitmapImageRep:rep) else{return nil}
+        NSGraphicsContext.saveGraphicsState();NSGraphicsContext.current=ctx;ctx.imageInterpolation = .high
+        NSColor.clear.setFill();NSRect(x:0,y:0,width:96,height:96).fill(using:.copy)
+        let scale=min(96/native.size.width,96/native.size.height)
+        let w=native.size.width*scale,h=native.size.height*scale
+        native.draw(in:NSRect(x:(96-w)/2,y:(96-h)/2,width:w,height:h),from:.zero,operation:.sourceOver,fraction:1)
+        ctx.flushGraphics();NSGraphicsContext.restoreGraphicsState()
+        return rep.representation(using:.png,properties:[:])
+    }
+    /// Local code-native barn badge: recognizable at the smallest favicon size.
+    /// Custom/explicit icon choices still take priority, so this is only a fallback.
+    static func farmBadge()->NSImage {
+        NSImage(size:NSSize(width:32,height:32),flipped:false){rect in
+            let green=NSColor(calibratedRed:0.15,green:0.29,blue:0.21,alpha:1)
+            let cream=NSColor(calibratedRed:0.94,green:0.82,blue:0.57,alpha:1)
+            green.setFill()
+            NSBezierPath(roundedRect:rect.insetBy(dx:1,dy:1),xRadius:7,yRadius:7).fill()
+            // Simple vector silhouette, not a downloaded asset.
+            cream.setFill()
+            NSRect(x:7,y:7,width:18,height:14).fill()
+            let roof=NSBezierPath()
+            roof.move(to:NSPoint(x:5,y:20));roof.line(to:NSPoint(x:16,y:27))
+            roof.line(to:NSPoint(x:27,y:20));roof.close();roof.fill()
+            green.setFill();NSRect(x:13,y:7,width:6,height:10).fill()
+            NSRect(x:8,y:20,width:16,height:1.1).fill()
+            return true
+        }
+    }
+    static func monogram(_ name:String)->NSImage {
+        let hue=CGFloat(name.utf8.reduce(UInt32(2166136261)){($0 ^ UInt32($1)) &* 16777619} % 360)/360
+        let parts=name.split(whereSeparator:{!$0.isLetter && !$0.isNumber})
+        let initials=String(parts.prefix(2).compactMap(\.first)).uppercased()
+        let text=(initials.isEmpty ? "?":initials) as NSString
+        return NSImage(size:NSSize(width:32,height:32),flipped:false){rect in
+            NSColor(calibratedHue:hue,saturation:0.53,brightness:0.65,alpha:1).setFill()
+            NSBezierPath(roundedRect:rect.insetBy(dx:1,dy:1),xRadius:6,yRadius:6).fill()
+            let attrs:[NSAttributedString.Key:Any]=[.font:NSFont.systemFont(ofSize:15,weight:.bold),.foregroundColor:NSColor.white]
+            let size=text.size(withAttributes:attrs)
+            text.draw(at:NSPoint(x:rect.midX-size.width/2,y:rect.midY-size.height/2),withAttributes:attrs)
+            return true
+        }
+    }
+}
+@MainActor private final class DashboardRailMotion:ObservableObject {
+    static let compact:CGFloat=48
+    static let expanded:CGFloat=204
+    @Published private(set) var width:CGFloat=compact
+    private(set) var hovered=false
+    private(set) var pinned=false
+    private var animation:CADisplayLink?
+    private var from:CGFloat=compact,to:CGFloat=compact
+    private var started:CFTimeInterval=0,duration:CFTimeInterval=0
+    func hover(_ inside:Bool,source:NSView) {
+        guard inside != hovered else{return}
+        hovered=inside
+        let target=hovered || pinned ? Self.expanded:Self.compact
+        animate(target,source:source)
+    }
+    func pin(_ value:Bool) {
+        guard pinned != value else{return}
+        pinned=value
+        // Pinning changes the main content inset, so it commits immediately.
+        animation?.invalidate();animation=nil
+        to=hovered || pinned ? Self.expanded:Self.compact
+        width=to
+    }
+    func cancel() {animation?.invalidate();animation=nil}
+    private func animate(_ target:CGFloat,source:NSView) {
+        guard target != to else{return}
+        animation?.invalidate();animation=nil
+        from=width;to=target
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || abs(from-to)<0.5 {
+            width=target;return
+        }
+        started=CACurrentMediaTime()
+        duration=0.18*max(0.25,Double(abs(from-to)/(Self.expanded-Self.compact)))
+        let link=source.displayLink(target:self,selector:#selector(tick(_:)))
+        animation=link;link.add(to:.main,forMode:.common)
+    }
+    @objc private func tick(_ link:CADisplayLink) {
+        let t=min(1,max(0,(CACurrentMediaTime()-started)/duration)),eased=t*t*(3-2*t)
+        width=from+(to-from)*CGFloat(eased)
+        if t>=1 {link.invalidate();animation=nil;width=to}
+    }
+}
+private final class DashboardRailButton:NSButton {
+    override func hitTest(_ point:NSPoint)->NSView? {super.hitTest(point)==nil ? nil:self}
+}
+private final class DashboardRailDocument:NSView {override var isFlipped:Bool{true}}
+@MainActor private final class DashboardRailView:NSView {
+    override var isOpaque:Bool{true}
+    override func viewDidChangeEffectiveAppearance(){super.viewDidChangeEffectiveAppearance();updateBackground()}
+    private func updateBackground(){
+        // A floating rail covers the content, including AppKit focus rings.
+        // Never sample or blend the window behind it; resolve a solid system colour.
+        effectiveAppearance.performAsCurrentDrawingAppearance{
+            layer?.backgroundColor=NSColor.windowBackgroundColor.withAlphaComponent(1).cgColor
+        }
+    }
+    override var isFlipped:Bool{true}
+    var motion:DashboardRailMotion?
+    var onPin:((Bool)->Void)?
+    var onSelect:((String?)->Void)?
+    var onClose:((String)->Void)?
+    var onStep:((Int)->Void)?
+    var onReorder:((String,Int)->Void)?
+    var interactive=true
+    private var pointerTracking:NSTrackingArea?
+    private var eventMonitor:Any?
+    private var resignObserver:NSObjectProtocol?
+    private let pin=NSButton()
+    private let title=NSTextField(labelWithString:"OPEN TABS")
+    private let home=DashboardRailButton()
+    private let help=DashboardRailButton()
+    private let line=NSBox()
+    private let edge=NSBox()
+    private let scroller=NSScrollView()
+    private let tabDocument=DashboardRailDocument()
+    private let insertionMarker=NSView()
+    private struct RailDrag {
+        let id:String
+        let start:NSPoint
+        var dragging=false
+        var boundary:Int?
+    }
+    private var drag:RailDrag?
+    private var rows=[(item:DashboardRailItem,view:NSView,button:DashboardRailButton,close:NSButton)]()
+    private var savedItems=[DashboardRailItem]()
+    private var selected:String?
+    private var didConfigure=false
+    private var middlePressed:String?
+    private var wheel=DashboardWheelStepper()
+    private var homeIcon:NSImage?
+    private var labelByButton=[ObjectIdentifier:NSTextField]()
+    private let compact:CGFloat=48,expanded:CGFloat=204
+    override init(frame:NSRect){super.init(frame:frame);setup()}
+    required init?(coder:NSCoder){fatalError("Unsupported rail coder")}
+    private func setup(){
+        wantsLayer=true;layer?.masksToBounds=true;clipsToBounds=true;updateBackground()
+        setAccessibilityLabel("Open project tabs")
+        pin.image=NSImage(systemSymbolName:"sidebar.leading",accessibilityDescription:"Pin tab bar")
+        pin.isBordered=false;pin.target=self;pin.action=#selector(togglePin)
+        pin.toolTip="Pin expanded tabs";pin.setAccessibilityLabel("Pin expanded tabs")
+        addSubview(pin)
+        title.font=NSFont.systemFont(ofSize:11,weight:.semibold);title.textColor = .secondaryLabelColor
+        addSubview(title)
+        home.bezelStyle = .rounded;home.setButtonType(.pushOnPushOff)
+        home.target=self;home.action=#selector(selectHome);home.setAccessibilityLabel("Home");home.toolTip="Return to main dashboard"
+        let homeImage=NSImage(systemSymbolName:"house.fill",accessibilityDescription:nil)!
+        homeIcon=homeImage
+        addSubview(home)
+        addDecoration(home,label:"Home",image:homeImage)
+        help.bezelStyle = .rounded
+        help.target=self;help.action=#selector(openHelp);help.setAccessibilityLabel("Help");help.toolTip="Open Help tab"
+        addSubview(help)
+        addDecoration(help,label:"Help",image:NSImage(systemSymbolName:"questionmark.circle",accessibilityDescription:nil)!)
+        line.boxType = .separator;edge.boxType = .separator;addSubview(line);addSubview(edge)
+        scroller.documentView=tabDocument;scroller.drawsBackground=false;scroller.hasVerticalScroller=false;scroller.hasHorizontalScroller=false
+        scroller.borderType = .noBorder;scroller.autohidesScrollers=true;addSubview(scroller)
+        insertionMarker.wantsLayer=true;insertionMarker.isHidden=true
+        insertionMarker.setAccessibilityElement(false)
+        tabDocument.addSubview(insertionMarker)
+    }
+    func update(items:[DashboardRailItem],selected next:String?,pinned:Bool,enabled:Bool){
+        interactive=enabled
+        let oldSelection=selected
+        selected=next
+        if items != savedItems || !didConfigure {
+            // A project disappearing or changing during the gesture invalidates its old boundary.
+            cancelDrag()
+            savedItems=items;didConfigure=true
+            rows.forEach{$0.view.removeFromSuperview();labelByButton.removeValue(forKey:ObjectIdentifier($0.button))}
+            rows=[]
+            for item in items {
+                let row=NSView()
+                let button=DashboardRailButton()
+                button.bezelStyle = .rounded;button.setButtonType(.pushOnPushOff)
+                button.target=self;button.action=#selector(selectProject(_:));button.identifier=NSUserInterfaceItemIdentifier(item.id)
+                button.toolTip=item.title;button.setAccessibilityLabel("Switch to "+item.title)
+                let close=NSButton(image:NSImage(systemSymbolName:"xmark",accessibilityDescription:"Close "+item.title+" tab")!,target:self,action:#selector(closeProject(_:)))
+                close.identifier=button.identifier;close.isBordered=false;close.toolTip="Close "+item.title+" tab";close.setAccessibilityLabel("Close "+item.title+" tab")
+                row.addSubview(button);row.addSubview(close)
+                let icon=DashboardProjectIcons.image(item)
+                addDecoration(button,label:item.title,image:icon)
+                tabDocument.addSubview(row,positioned:.below,relativeTo:insertionMarker);rows.append((item,row,button,close))
+            }
+        }
+        pin.isEnabled=enabled;home.isEnabled=enabled;help.isEnabled=enabled
+        home.state=next==nil ? .on:.off
+        updateLabel(home,active:next==nil)
+        for row in rows {
+            let active=row.item.id==next
+            row.button.isEnabled=enabled;row.close.isEnabled=enabled
+            row.button.state=active ? .on:.off;updateLabel(row.button,active:active)
+        }
+        let hint=pinned ? "Unpin tab bar (expand on hover)":"Pin expanded tabs"
+        pin.toolTip=hint;pin.setAccessibilityLabel(pinned ? "Unpin tab bar":"Pin expanded tabs")
+        pin.contentTintColor=pinned ? .controlAccentColor:nil
+        if !enabled {middlePressed=nil;cancelDrag();motion?.hover(false,source:self)}
+        needsLayout=true
+        if oldSelection != next {layoutSubtreeIfNeeded();revealSelected()}
+    }
+    private func updateLabel(_ b:DashboardRailButton,active:Bool){
+        let label=labelByButton[ObjectIdentifier(b)]
+        label?.font=NSFont.systemFont(ofSize:12,weight:active ? .semibold:.regular)
+        label?.textColor=active ? .white:.labelColor
+    }
+    private func addDecoration(_ b:DashboardRailButton,label:String,image:NSImage){
+        b.clipsToBounds=true;b.title="";b.image=nil;b.imagePosition = .noImage
+        let icon=NSImageView(image:image);icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.translatesAutoresizingMaskIntoConstraints=false;b.addSubview(icon)
+        let labelView=NSTextField(labelWithString:label);labelView.font=NSFont.systemFont(ofSize:12);labelView.lineBreakMode = .byTruncatingTail
+        labelView.translatesAutoresizingMaskIntoConstraints=false;b.addSubview(labelView)
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo:b.leadingAnchor,constant:8),icon.widthAnchor.constraint(equalToConstant:20),icon.heightAnchor.constraint(equalToConstant:20),icon.centerYAnchor.constraint(equalTo:b.centerYAnchor),
+            labelView.leadingAnchor.constraint(equalTo:b.leadingAnchor,constant:45),labelView.widthAnchor.constraint(equalToConstant:112),labelView.centerYAnchor.constraint(equalTo:b.centerYAnchor)
+        ])
+        labelByButton[ObjectIdentifier(b)]=labelView
+    }
+    override func layout(){
+        super.layout()
+        let w=max(compact,min(expanded,bounds.width)),h=bounds.height
+        let reveal=max(0,min(1,(w-compact)/(expanded-compact)))
+        pin.frame=NSRect(x:8,y:10,width:32,height:30)
+        title.frame=NSRect(x:48,y:16,width:140,height:19);title.isHidden=reveal<0.001
+        home.frame=NSRect(x:6,y:45,width:w-12,height:34)
+        line.frame=NSRect(x:12,y:86,width:max(1,w-24),height:1)
+        // The fixed help affordance never participates in tab drag/reorder.
+        scroller.frame=NSRect(x:6,y:96,width:w-12,height:max(0,h-146))
+        help.frame=NSRect(x:6,y:max(96,h-42),width:w-12,height:34)
+        tabDocument.frame=NSRect(x:0,y:0,width:max(1,w-12),height:max(0,CGFloat(rows.count)*39-5))
+        for (i,row) in rows.enumerated(){
+            row.view.frame=NSRect(x:0,y:CGFloat(i)*39,width:w-12,height:34)
+            row.button.frame=NSRect(x:0,y:0,width:w-12-26*reveal,height:34)
+            // Close follows the animated outer edge. It cannot intercept an icon.
+            row.close.frame=NSRect(x:w-12-24,y:2,width:24,height:30)
+            row.close.alphaValue=reveal;row.close.isHidden=reveal<0.60
+        }
+        updateInsertionMarker()
+        edge.frame=NSRect(x:w-1,y:0,width:1,height:h)
+    }
+    private func revealSelected(){
+        if let row=rows.first(where:{$0.item.id==selected}){tabDocument.scrollToVisible(row.view.frame)}
+    }
+    @objc private func togglePin(){guard interactive else{return};onPin?(!(motion?.pinned ?? false))}
+    @objc private func selectHome(){guard interactive else{return};onSelect?(nil)}
+    @objc private func openHelp(){guard interactive else{return};onSelect?(DashboardTabSession.helpID)}
+    @objc private func selectProject(_ b:NSButton){if interactive,let id=b.identifier?.rawValue{onSelect?(id)}}
+    @objc private func closeProject(_ b:NSButton){if interactive,let id=b.identifier?.rawValue{onClose?(id)}}
+    override func updateTrackingAreas(){
+        if let pointerTracking{removeTrackingArea(pointerTracking)}
+        super.updateTrackingAreas()
+        let a=NSTrackingArea(rect:.zero,options:[.mouseEnteredAndExited,.activeInKeyWindow,.inVisibleRect],owner:self,userInfo:nil)
+        addTrackingArea(a);pointerTracking=a
+    }
+    override func mouseEntered(with event:NSEvent){checkHover()}
+    override func mouseExited(with event:NSEvent){checkHover()}
+    private func checkHover(){
+        guard let window,window.isKeyWindow else{return}
+        motion?.hover(interactive && (drag != nil || contains(window.mouseLocationOutsideOfEventStream)),source:self)
+    }
+    private func contains(_ p:NSPoint)->Bool {bounds.contains(convert(p,from:nil))}
+    override func viewDidMoveToWindow(){
+        super.viewDidMoveToWindow()
+        detachEvents()
+        guard let window else{return}
+        window.acceptsMouseMovedEvents=true
+        eventMonitor=NSEvent.addLocalMonitorForEvents(matching:[.mouseMoved,.scrollWheel,.otherMouseDown,.otherMouseUp,.leftMouseDown,.leftMouseDragged,.leftMouseUp,.keyDown]){[weak self] e in
+            guard let self,e.window===self.window,self.interactive else{return e}
+            let inside=self.contains(e.locationInWindow)
+            switch e.type {
+            case .keyDown:
+                if e.keyCode==53,self.drag != nil {self.cancelDrag();self.checkHover();return nil}
+                let flags=e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if e.keyCode==48 && (flags == .control || flags==[.control,.shift]) {
+                    let choices:[String?]=[nil]+self.savedItems.map{Optional($0.id)}
+                    let index=choices.firstIndex(where:{$0==self.selected}) ?? 0
+                    let next=(index+(flags.contains(.shift) ? choices.count-1:1)) % choices.count
+                    self.onSelect?(choices[next]);return nil
+                }
+                if flags == .command,e.charactersIgnoringModifiers=="1" {self.onSelect?(nil);return nil}
+                if flags == .command,e.charactersIgnoringModifiers=="w",let id=self.selected {self.onClose?(id);return nil}
+                return e
+            case .mouseMoved:
+                self.motion?.hover(inside || self.drag != nil,source:self);return e
+            case .leftMouseDown:
+                guard inside,e.modifierFlags.intersection([.control,.command,.option,.shift]).isEmpty,
+                      let id=self.dragTarget(at:e.locationInWindow) else{return e}
+                self.drag=RailDrag(id:id,start:e.locationInWindow)
+                self.motion?.hover(true,source:self)
+                return nil
+            case .leftMouseDragged:
+                guard var gesture=self.drag else{return e}
+                if hypot(e.locationInWindow.x-gesture.start.x,e.locationInWindow.y-gesture.start.y)>=5 {gesture.dragging=true}
+                if gesture.dragging {
+                    self.autoScrollDrag(at:e.locationInWindow)
+                    gesture.boundary=self.insertionBoundary(at:e.locationInWindow)
+                }
+                self.drag=gesture;self.updateInsertionMarker();return nil
+            case .leftMouseUp:
+                guard let gesture=self.drag else{return e}
+                let boundary=gesture.dragging ? self.insertionBoundary(at:e.locationInWindow):nil
+                self.cancelDrag();self.checkHover()
+                if let boundary {self.onReorder?(gesture.id,boundary)}
+                else if !gesture.dragging,self.dragTarget(at:e.locationInWindow)==gesture.id {self.onSelect?(gesture.id)}
+                return nil
+            case .scrollWheel:
+                if self.drag != nil {return inside ? nil:e}
+                self.motion?.hover(inside,source:self)
+                guard inside else{return e}
+                if abs(e.scrollingDeltaY)>=abs(e.scrollingDeltaX),
+                   let step=self.wheel.step(delta:e.scrollingDeltaY,precise:e.hasPreciseScrollingDeltas,momentum:!e.momentumPhase.isEmpty,begin:e.phase.contains(.began),end:e.phase.contains(.ended)||e.phase.contains(.cancelled),time:e.timestamp){self.onStep?(step)}
+                return nil
+            case .otherMouseDown,.otherMouseUp:
+                guard e.buttonNumber==2 else{return e}
+                let key=inside ? self.middleTarget(at:e.locationInWindow):nil
+                if e.type == .otherMouseDown {self.middlePressed=key;return key==nil ? e:nil}
+                guard let down=self.middlePressed else{return e}
+                self.middlePressed=nil
+                if down==key{self.onClose?(down)}
+                return nil
+            default: return e
+            }
+        }
+        resignObserver=NotificationCenter.default.addObserver(forName:NSWindow.didResignKeyNotification,object:window,queue:.main){[weak self] _ in
+            Task{@MainActor in
+                guard let self else{return}
+                self.middlePressed=nil;self.cancelDrag();self.motion?.hover(false,source:self)
+            }
+        }
+    }
+    private func dragTarget(at p:NSPoint)->String? {
+        guard contains(p),scroller.contentView.bounds.contains(scroller.contentView.convert(p,from:nil)) else{return nil}
+        return rows.first(where:{$0.button.bounds.contains($0.button.convert(p,from:nil))})?.item.id
+    }
+    private func insertionBoundary(at p:NSPoint)->Int? {
+        guard contains(p),scroller.contentView.bounds.contains(scroller.contentView.convert(p,from:nil)) else{return nil}
+        let y=tabDocument.convert(p,from:nil).y
+        let position=Int(floor((y+22)/39))
+        return max(0,min(rows.count,position))
+    }
+    private func autoScrollDrag(at p:NSPoint){
+        let clip=scroller.contentView,point=clip.convert(p,from:nil),visible=clip.bounds
+        guard visible.contains(point),tabDocument.bounds.height>visible.height else{return}
+        let delta:CGFloat=point.y<visible.minY+22 ? -18:(point.y>visible.maxY-22 ? 18:0)
+        guard delta != 0 else{return}
+        clip.scroll(to:NSPoint(x:visible.minX,y:max(0,min(tabDocument.bounds.height-visible.height,visible.minY+delta))))
+        scroller.reflectScrolledClipView(clip)
+    }
+    private func updateInsertionMarker(){
+        guard let gesture=drag,gesture.dragging,let boundary=gesture.boundary,
+              let source=rows.firstIndex(where:{$0.item.id==gesture.id}),
+              boundary != source,boundary != source+1 else{insertionMarker.isHidden=true;return}
+        let h=tabDocument.bounds.height
+        insertionMarker.frame=NSRect(x:2,y:max(0,min(h-3,CGFloat(boundary)*39-4)),width:max(1,tabDocument.bounds.width-4),height:3)
+        effectiveAppearance.performAsCurrentDrawingAppearance{insertionMarker.layer?.backgroundColor=NSColor.controlAccentColor.cgColor}
+        insertionMarker.isHidden=false
+    }
+    private func cancelDrag(){drag=nil;insertionMarker.isHidden=true}
+    private func middleTarget(at p:NSPoint)->String? {
+        guard contains(p),scroller.contentView.bounds.contains(scroller.contentView.convert(p,from:nil)) else{return nil}
+        return rows.first(where:{$0.view.bounds.contains($0.view.convert(p,from:nil))})?.item.id
+    }
+    func detachEvents(){
+        if let eventMonitor{NSEvent.removeMonitor(eventMonitor)}
+        eventMonitor=nil
+        if let resignObserver{NotificationCenter.default.removeObserver(resignObserver)}
+        resignObserver=nil;middlePressed=nil;cancelDrag()
+    }
+}
+private struct DashboardNativeRail:NSViewRepresentable {
+    let items:[DashboardRailItem]
+    let selected:String?
+    let pinned:Bool
+    let enabled:Bool
+    let motion:DashboardRailMotion
+    let onPin:(Bool)->Void
+    let onSelect:(String?)->Void
+    let onClose:(String)->Void
+    let onStep:(Int)->Void
+    let onReorder:(String,Int)->Void
+    func makeNSView(context:Context)->DashboardRailView {DashboardRailView(frame:.zero)}
+    func updateNSView(_ v:DashboardRailView,context:Context){
+        v.motion=motion
+        v.onPin={value in motion.pin(value);onPin(value)}
+        v.onSelect=onSelect;v.onClose=onClose;v.onStep=onStep;v.onReorder=onReorder
+        v.update(items:items,selected:selected,pinned:pinned,enabled:enabled)
+    }
+    static func dismantleNSView(_ v:DashboardRailView,coordinator:()){
+        v.detachEvents();v.motion?.cancel()
+    }
+}
+private struct DashboardRailOverlay:View {
+    let items:[DashboardRailItem]
+    let selected:String?
+    @Binding var pinned:Bool
+    let enabled:Bool
+    let onSelect:(String?)->Void
+    let onClose:(String)->Void
+    let onStep:(Int)->Void
+    let onReorder:(String,Int)->Void
+    @StateObject private var motion=DashboardRailMotion()
+    var body:some View {
+        DashboardNativeRail(items:items,selected:selected,pinned:pinned,enabled:enabled,motion:motion,onPin:{pinned=$0},onSelect:onSelect,onClose:onClose,onStep:onStep,onReorder:onReorder)
+            .frame(width:motion.width).frame(maxHeight:.infinity)
+            .allowsHitTesting(enabled)
+            .onChange(of:pinned,initial:true){_,value in motion.pin(value)}
+    }
+}
+
+/// Smooth only discrete vertical wheel events inside a native content scroller.
+    /// No synthetic events, system settings, background work, or trackpad interception.
+@MainActor private final class DashboardSmoothScrollView:NSView {
+    private var monitor:Any?
+    private weak var scroll:NSScrollView?
+    private var animation:CADisplayLink?
+    private var from:CGFloat=0,target:CGFloat=0
+    private var started:CFTimeInterval=0
+    var enabled=true {didSet {if !enabled {stop()}}}
+    override func hitTest(_ point:NSPoint)->NSView?{nil}
+    override func viewDidMoveToWindow(){
+        super.viewDidMoveToWindow();detach()
+        guard window != nil else{return}
+        monitor=NSEvent.addLocalMonitorForEvents(matching:[.scrollWheel,.leftMouseDown,.rightMouseDown,.keyDown]){[weak self] event in
+            guard let self,event.window===self.window else{return event}
+            guard self.enabled else{return event}
+            guard event.type == .scrollWheel else{self.stop();return event}
+            if event.hasPreciseScrollingDeltas || !event.momentumPhase.isEmpty {self.stop();return event}
+            guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                  event.modifierFlags.intersection([.command,.control,.option,.shift]).isEmpty,
+                  abs(event.scrollingDeltaY)>abs(event.scrollingDeltaX),event.scrollingDeltaY != 0,
+                  let scroller=self.contentScroller(at:event.locationInWindow) else{return event}
+            return self.move(scroller,event.scrollingDeltaY) ? nil:event
+        }
+    }
+    private func contentScroller(at point:NSPoint)->NSScrollView? {
+        guard let root=window?.contentView else{return nil}
+        // Overlay rail has its own wheel navigation. It must never be mistaken
+        // for a content scroll view even if the website/content lies behind it.
+        func railContains(_ view:NSView)->Bool {
+            if view.isHidden{return false}
+            if let rail=view as? DashboardRailView,rail.bounds.contains(rail.convert(point,from:nil)){return true}
+            return view.subviews.contains(where:railContains)
+        }
+        if railContains(root){return nil}
+        var hit=root.hitTest(root.convert(point,from:nil))
+        while let view=hit{
+            if let s=view as? NSScrollView,let doc=s.documentView,
+               s.contentView.bounds.contains(s.contentView.convert(point,from:nil)),
+               doc.frame.height>s.contentView.bounds.height+1{return s}
+            hit=view.superview
+        }
+        return nil
+    }
+    private func move(_ scroller:NSScrollView,_ delta:CGFloat)->Bool{
+        let clip=scroller.contentView
+        let current=clip.bounds.origin.y
+        let continuing=scroll===scroller && animation != nil
+        let base=continuing ? target:current
+        let amount=DashboardContentScrollCurve.distance(delta:delta,line:scroller.verticalLineScroll,viewport:clip.bounds.height)
+        let direction:CGFloat=clip.isFlipped ? -1:1
+        var desired=clip.bounds;desired.origin.y=base+direction*amount
+        let next=clip.constrainBoundsRect(desired).origin.y
+        if abs(next-current)<0.5 {stop();return false}
+        animation?.invalidate();scroll=scroller;from=current;target=next;started=CACurrentMediaTime()
+        let link=scroller.displayLink(target:self,selector:#selector(tick(_:)))
+        animation=link;link.add(to:.main,forMode:.common)
+        return true
+    }
+    @objc private func tick(_ link:CADisplayLink){
+        guard let scroller=scroll,scroller.window===window else{stop();return}
+        let clip=scroller.contentView
+        let progress=min(1,(CACurrentMediaTime()-started)/DashboardContentScrollCurve.duration)
+        var next=clip.bounds;next.origin.y=DashboardContentScrollCurve.position(from:from,to:target,progress:progress)
+        let point=clip.constrainBoundsRect(next).origin
+        clip.scroll(to:point);scroller.reflectScrolledClipView(clip)
+        if progress>=1{stop()}
+    }
+    private func stop(){animation?.invalidate();animation=nil;scroll=nil}
+    func detach(){stop();if let monitor{NSEvent.removeMonitor(monitor)};monitor=nil}
+}
+private struct DashboardSmoothScrollHost:NSViewRepresentable {
+    let enabled:Bool
+    func makeNSView(context:Context)->DashboardSmoothScrollView{
+        let view=DashboardSmoothScrollView();view.enabled=enabled;return view
+    }
+    func updateNSView(_ nsView:DashboardSmoothScrollView,context:Context){nsView.enabled=enabled}
+    static func dismantleNSView(_ nsView:DashboardSmoothScrollView,coordinator:()){nsView.detach()}
+}
+/// Help is an ordinary closeable tab, with no network, project scans, or previews.
+private struct DashboardHelpPage:View {
+    let palette:PassivePalette
+    let initialOffset:CGFloat
+    let save:(CGFloat)->Void
+    @PassiveState private var active:Chapter = .overview
+    @PassiveState private var currentOffset:CGFloat=0
+    @PassiveState private var chapterFrames:[Chapter:CGRect]=[:]
+    @PassiveState private var jump:DashboardScrollJump?
+    private enum Chapter:String,CaseIterable {
+        case overview="Overview"
+        case tabs="Tabs & navigation"
+        case discovery="Project discovery & overview"
+        case home="Home sections"
+        case search="Search & documents"
+        case builds="Builds, media & previews"
+        case appearance="Appearance & privacy"
+        var symbol:String {
+            switch self {
+            case .overview:return "questionmark.circle"
+            case .tabs:return "sidebar.leading"
+            case .discovery:return "folder.badge.gearshape"
+            case .home:return "house"
+            case .search:return "magnifyingglass"
+            case .builds:return "photo.on.rectangle"
+            case .appearance:return "lock.shield"
+            }
+        }
+    }
+    private struct ChapterFrames:PreferenceKey {
+        static let defaultValue:[Chapter:CGRect]=[:]
+        static func reduce(value:inout [Chapter:CGRect],nextValue:()->[Chapter:CGRect]) {
+            value.merge(nextValue(),uniquingKeysWith:{_,new in new})
+        }
+    }
+    private func marker(_ chapter:Chapter)->some View {
+        GeometryReader { geometry in
+            Color.clear.preference(key:ChapterFrames.self,value:[chapter:geometry.frame(in:.named("DashboardHelpReader"))])
+        }
+    }
+    private func section(_ chapter:Chapter,@ViewBuilder body:()->some View)->some View {
+        VStack(alignment:.leading,spacing:10){
+            Label(chapter.rawValue,systemImage:chapter.symbol).font(DashboardType.heading).foregroundStyle(palette.green)
+                .accessibilityAddTraits(.isHeader)
+            body()
+        }.frame(maxWidth:.infinity,alignment:.leading).passiveCard(palette)
+            .background(marker(chapter)).id(chapter)
+    }
+    private func chapterRow(_ chapter:Chapter,action:@escaping ()->Void)->some View {
+        Button(action:action) {
+            HStack(spacing:8) {
+                Text(String(format:"%02d",(Chapter.allCases.firstIndex(of:chapter) ?? 0)+1))
+                    .font(DashboardType.small.weight(.semibold)).monospacedDigit().frame(width:21,alignment:.leading)
+                Text(chapter.rawValue).lineLimit(2).fixedSize(horizontal:false,vertical:true)
+                Spacer(minLength:0)
+            }.font(DashboardType.caption.weight(active==chapter ? .semibold:.medium))
+                .foregroundStyle(active==chapter ? palette.green:palette.muted)
+                .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,9).padding(.vertical,9)
+                .background(active==chapter ? palette.green.opacity(0.13):Color.clear,in:RoundedRectangle(cornerRadius:8))
+                .overlay(alignment:.leading) {
+                    if active==chapter {Capsule().fill(palette.green).frame(width:3).padding(.vertical,4)}
+                }
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(chapter.rawValue)
+            .accessibilityAddTraits(active==chapter ? [.isSelected]:[])
+            .help("Jump to "+chapter.rawValue)
+    }
+    private func currentChapter(_ frames:[Chapter:CGRect],height:CGFloat)->Chapter {
+        // Pick the last heading crossing the reader's upper edge. The last
+        // chapter is selected at the bottom even when its header cannot align.
+        if let end=frames[.appearance],end.maxY<=height-12,end.minY<height*0.65 {return .appearance}
+        return Chapter.allCases.last(where:{(frames[$0]?.minY ?? .infinity)<=36}) ?? .overview
+    }
+    private func item(_ title:String,_ explanation:String)->some View {
+        VStack(alignment:.leading,spacing:3){
+            Text(title).font(DashboardType.subheading)
+            Text(explanation).font(DashboardType.body).foregroundStyle(palette.muted).fixedSize(horizontal:false,vertical:true)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    var body:some View {
+        GeometryReader { geometry in
+            HStack(spacing:0) {
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("HELP CHAPTERS").font(DashboardType.small.weight(.semibold)).foregroundStyle(palette.muted)
+                                .padding(.horizontal,9).padding(.bottom,7)
+                            ForEach(Chapter.allCases,id:\.self){ chapter in
+                                chapterRow(chapter) {
+                                    guard chapter == .overview || chapterFrames[chapter] != nil else{return}
+                                    let destination=chapter == .overview ? 0:max(0,currentOffset+(chapterFrames[chapter]?.minY ?? 0))
+                                    jump=DashboardScrollJump(offset:destination)
+                                    active=chapter
+                                }
+                            }
+                        }.padding(11).frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(width:geometry.size.width>=700 ? 202:146)
+                        .background(palette.card.opacity(0.66))
+                    Divider()
+                    RememberedProjectScroll(initialOffset:initialOffset,save:save,jump:jump,observeOffset:{currentOffset=$0}) {
+                        VStack(spacing:0) {
+                            Color.clear.frame(height:0).id(Chapter.overview).background(marker(.overview))
+                            content.padding(20).frame(maxWidth:1000).frame(maxWidth:.infinity)
+                        }
+                    }.coordinateSpace(name:"DashboardHelpReader")
+                        .onPreferenceChange(ChapterFrames.self){frames in
+                            chapterFrames=frames
+                            active=currentChapter(frames,height:geometry.size.height)
+                        }
+            }
+        }.accessibilityElement(children:.contain).accessibilityIdentifier("DashboardHelpPage")
+    }
+    private var content:some View {
+        VStack(alignment:.leading,spacing:15){
+            Label("Studio Dashboard Help",systemImage:"questionmark.circle.fill").font(DashboardType.title).accessibilityAddTraits(.isHeader)
+            Text("A local, read-only workspace for checking what changed, opening project files and testing builds.").foregroundStyle(palette.muted)
+            section(.tabs){
+                item("Home and project tabs","Home is permanent. Click a project card to open its own tab. Hover over the icon rail to expand it, or use the top pin button to keep it expanded. Click or scroll the wheel over the rail to switch tabs; drag tabs up or down to reorder. Middle-click or use × to close a tab. The Help button opens this same tab without creating duplicates.")
+                item("Pick up where you left off","Open tabs, their order, selected tab and scroll positions are restored when you reopen the app. New or previously closed tabs start at the top. Missing projects are skipped, and inactive tabs load only when selected.")
+                item("Keyboard shortcuts","Control–Tab / Control–Shift–Tab cycle tabs. Command–1 returns to Home. Command–W closes the selected tab (or the window on Home). Ordinary scrolling stays in the page; trackpad gestures remain native.")
+                item("Settings","Open Studio Dashboard → Settings (Command–comma). General controls session restoration and smooth physical wheel scrolling. Appearance controls Auto/Light/Dark and whether the tab rail auto-expands on hover or stays pinned. Projects manages read-only discovery sources and additional project folders or collections. Changes take effect immediately except session restoration, which applies at next launch.")
+                item("Go to top","After scrolling down a long page, the circular up-arrow appears at the bottom right. Click it to return quickly to the very top; it disappears when you are near the start.")
+            }
+            section(.discovery){
+                item("Project folders","The Projects page discovers folders in ~/Projects and registered local Codex project roots. Settings → Projects lets you toggle Codex discovery, add a project directory or a collection of projects, and remove custom sources. Missing and duplicate roots are skipped.")
+                item("Project cards","Favourites appear first, followed by the latest meaningful file updates. Click anywhere on a card to open it; the star pins it and the change count opens its changes. Right-click a card or project icon to choose or reset a local image. Git labels describe the current repository state, not agent activity.")
+                item("Local refresh","Project files are monitored while the window is open; discovery checks for membership changes periodically. The footer shows the latest refresh time. No manual refresh is usually needed.")
+            }
+            section(.home){
+                item("Projects","See your local projects and current status. Open a project to read its status, documents, builds and previews.")
+                item("Recent activity","Browse saved document, build and media changes in timestamp order. Filter by type and switch between compact List and thumbnail Gallery. Scroll to load more.")
+                item("Favourites","Star a project or document to pin it here. Click the star again to remove it; the original file is unchanged.")
+                item("Review","An amber badge counts all builds not yet marked tested or changed since the last test. Filter the queue by project and inspect recent clips. Mark tested only after personally testing that exact build; Clear tested mark removes your mark.")
+            }
+            section(.search){
+                item("Search from Home","Find projects, filenames and recognised document text. Include history searches archived text as well. A document opened from search highlights its matching text.")
+                item("Project documents","Click the status, goals, brief, history or other recognised document to read it without changing files. Use the star to pin and Reveal to find the actual file. The document Find field (Command–F) provides a match count and previous/next navigation.")
+                item("Git changes","Show changes compares a tracked UTF-8 file with HEAD, including staged and unstaged edits; it never stages or modifies a file. Show latest committed change compares the last commit affecting that path with its first parent. A renamed path appears as an addition. Show document returns to reading; Refresh re-reads the diff.")
+                item("Changes since last review","A project's change badge lists new and updated recognised files since your last acknowledgement. Opening an updated document here starts in the Git comparison when available. Mark all as seen clears that project's indicator; it does not mark a build tested. HISTORY edits are excluded.")
+            }
+            section(.builds){
+                item("Builds and deliverables","Inspect discovered apps and packages, version/build numbers, modification date and logical size. Open launches the default app; Reveal selects it in Finder. Rebuilt packages may need retesting. The test mark tracks local metadata, not full content integrity.")
+                item("Preview controls","Click an image, clip or document to open a preview without leaving the current page. Use Left/Right Arrow or the onscreen chevrons to browse. The media sequence stays stable while the preview is open. Video and audio use native playback controls and start paused. Other supported formats use Quick Look.")
+                item("Maximise, restore and close","The centred Maximise / Restore button fills the app window or returns to the default preview size. Click Done, Esc or the applicable backdrop/image to close. Open project jumps from a preview to its project; Open and Reveal use the default app and Finder.")
+            }
+            section(.appearance){
+                item("Appearance","Use the top-right menu or Settings for Auto (system), Dark or Light. The centred date/time follows your Mac. Tooltips and accessibility labels explain controls.")
+                item("Local data only","The app never calls an AI model, sends agent reports, reads conversations or writes project files. It reads project files and local metadata; favourites, test marks, review snapshots, custom icons, discovery settings and tab state are saved in macOS app preferences. Search and image caches are bounded and recreated as needed.")
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+
+/// Coalesce wheel-driven geometry changes; navigation and orderly exit flush the
+/// most recent small snapshot immediately. No scroll action mounts another page.
+@MainActor private final class DashboardSessionWriter {
+    private var pending:DashboardTabSession?
+    private var saved:DashboardTabSession?
+    private var task:Task<Void,Never>?
+    let enabled:Bool
+    init(enabled:Bool){self.enabled=enabled}
+    func record(_ session:DashboardTabSession,immediate:Bool=false) {
+        guard enabled else{return}
+        pending=session
+        if immediate {flush();return}
+        guard task==nil else{return}
+        task=Task {[weak self] in
+            try? await Task.sleep(for:.milliseconds(220))
+            guard !Task.isCancelled else{return}
+            self?.flush()
+        }
+    }
+    func flush(){
+        task?.cancel();task=nil
+        guard let next=pending,next != saved else{return}
+        next.save();saved=next
     }
 }
 
@@ -824,8 +1664,19 @@ struct PassiveHome: View {
     @Environment(\.colorScheme) private var scheme
     let autoRefresh:Bool
     @PassiveState private var projectTabs:ProjectTabState
+    private var railPinned:Bool {store.railPinned}
+    @PassiveState private var sessionWriter:DashboardSessionWriter
     private var selected:String? {projectTabs.selected}
-    init(store:PassiveStore, initialProject:String?=nil, autoRefresh:Bool=true) { self.store=store; self.autoRefresh=autoRefresh; self._projectTabs=PassiveState(wrappedValue:ProjectTabState(initial:initialProject)) }
+    private var showingHelp:Bool {selected==DashboardTabSession.helpID}
+    init(store:PassiveStore, initialProject:String?=nil, autoRefresh:Bool=true, persistSession:Bool?=nil) {
+        self.store=store;self.autoRefresh=autoRefresh
+        let persist=persistSession ?? (autoRefresh && initialProject==nil)
+        let session=persist ? DashboardTabSession.launch(restoring:store.restoresSession):DashboardTabSession()
+        self._projectTabs=PassiveState(wrappedValue:persist ? ProjectTabState(restoring:session):ProjectTabState(initial:initialProject))
+        self._sessionWriter=PassiveState(wrappedValue:DashboardSessionWriter(enabled:persist))
+        self._tab=PassiveState(wrappedValue:HomeTab(rawValue:session.homeSection) ?? .projects)
+        self._projectMediaModes=PassiveState(wrappedValue:session.mediaModes.compactMapValues{FileDisplayMode(rawValue:$0)})
+    }
     private enum HomeTab:String,CaseIterable {case projects="Projects",recent="Recent activity",favourites="Favourites",review="Review"}
     @PassiveState private var tab:HomeTab = .projects
     @PassiveState private var recentFilter="All"
@@ -835,7 +1686,7 @@ struct PassiveHome: View {
     @PassiveState private var reviewProjectID:String?
     private var changesExpanded:Bool {
         get {selected.map{projectTabs.expanded.contains($0)} ?? false}
-        nonmutating set {if let selected {projectTabs.setChanges(newValue,for:selected)}}
+        nonmutating set {if let selected {projectTabs.setChanges(newValue,for:selected);recordSession(immediate:true)}}
     }
     @PassiveState private var previewProjectID:String?
     @PassiveState private var previewQuery=""
@@ -860,9 +1711,28 @@ struct PassiveHome: View {
         if gallery != nil {Task{await ThumbnailLoader.gallery.purge()}}
         document=nil;gallery=nil;buildDetail=nil;previewProjectID=nil;previewQuery="";previewChangeEntry=false;previewMaximised=false
     }
+    private func recordSession(immediate:Bool=false) {
+        sessionWriter.record(projectTabs.snapshot(homeSection:tab.rawValue,railPinned:railPinned,
+                                                  mediaModes:projectMediaModes.mapValues(\.rawValue)),immediate:immediate)
+    }
+    private func saveTabOffset(_ offset:CGFloat,id:String) {
+        projectTabs.setOffset(offset,for:id);recordSession()
+    }
+    private func saveHomeOffset(_ offset:CGFloat,section:String) {
+        projectTabs.setHomeOffset(offset,for:section);recordSession()
+    }
+    private func reconcileTabs(_ projects:[LocalProject]) {
+        let available=Set(projects.map(\.id))
+        if let selected,selected != DashboardTabSession.helpID,!available.contains(selected){closePreview()}
+        projectTabs.reconcile(available)
+        projectMediaModes=projectMediaModes.filter{available.contains($0.key)}
+        if let previewProjectID,!available.contains(previewProjectID){closePreview()}
+        recordSession(immediate:true)
+    }
     private func goToProject(_ project:LocalProject,showChanges:Bool=false){
         closePreview()
         projectTabs.open(project.id,showChanges:showChanges)
+        recordSession(immediate:true)
     }
     private func togglePreviewMaximised(){previewMaximised.toggle()}
     private var openPreviewProject:(()->Void)? {
@@ -888,12 +1758,22 @@ struct PassiveHome: View {
             VStack(spacing:0) {
                 header
                 Divider()
-                if let project {
-                    RememberedProjectScroll(initialOffset:projectTabs.offsets[project.id] ?? 0,save:{projectTabs.setOffset($0,for:project.id)}) {
+                if showingHelp {
+                    DashboardHelpPage(palette:palette,initialOffset:projectTabs.offsets[DashboardTabSession.helpID] ?? 0,
+                                      save:{saveTabOffset($0,id:DashboardTabSession.helpID)})
+                        .id(DashboardTabSession.helpID)
+                } else if let project {
+                    RememberedProjectScroll(initialOffset:projectTabs.offsets[project.id] ?? 0,save:{saveTabOffset($0,id:project.id)}) {
                         detail(project).padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)
                     }.id(project.id)
+                } else if selected != nil || (store.lastRefresh==nil && autoRefresh && !searching) {
+                    VStack(spacing:12){ProgressView();Text("Discovering local projects…").foregroundStyle(palette.muted)}
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
-                    ScrollView {
+                    let section=tab.rawValue
+                    RememberedProjectScroll(initialOffset:searching ? 0:(projectTabs.homeOffsets[section] ?? 0),save:{offset in
+                        if !searching {saveHomeOffset(offset,section:section)}
+                    }) {
                         VStack(alignment:.leading,spacing:14) {
                             if searching {
                                 searchResults
@@ -904,19 +1784,15 @@ struct PassiveHome: View {
                             } else if tab == .review {
                                 reviewView
                             } else {
-                                HStack {
-                                    Text("Local projects").font(DashboardType.section)
-                                    Spacer()
-                                    projectSourcesMenu
-                                }
+                                Text("Local projects").font(DashboardType.section)
                                 Text("Read-only · directly from local project files").font(DashboardType.body).foregroundStyle(palette.green)
-                                if shown.isEmpty {ContentUnavailableView("No projects",systemImage:"folder",description:Text("Open a local project in Codex or add a project folder or collection."))}
-                                LazyVGrid(columns:[GridItem(.adaptive(minimum: min(300, max(190,geometry.size.width-44))),spacing:14)],spacing:14) {
+                                if shown.isEmpty {ContentUnavailableView("No projects",systemImage:"folder",description:Text("Open a local project in Codex or add a project folder or collection in Settings → Projects."))}
+                                LazyVGrid(columns:[GridItem(.adaptive(minimum: min(300, max(190,geometry.size.width-(railPinned ? 204:48)-44))),spacing:14)],spacing:14) {
                                     ForEach(shown){ project in projectCard(project) }
                                 }
                             }
                         }.padding(20).frame(maxWidth:1100).frame(maxWidth:.infinity)
-                    }
+                    }.id(searching ? "dashboard-search": "dashboard-home-"+section)
                 }
                 Divider()
                 HStack(spacing:8){
@@ -926,8 +1802,13 @@ struct PassiveHome: View {
                     if let date=store.lastRefresh {Text("Refreshed "+date.formatted(date:.omitted,time:.shortened)).font(DashboardType.caption)}
                 }.padding(.horizontal,16).padding(.vertical,9).foregroundStyle(palette.muted)
             }.foregroundStyle(palette.text).background(palette.paper)
+            .padding(.leading,railPinned ? 204:48)
             .disabled(document != nil || gallery != nil || buildDetail != nil)
-        }.frame(minWidth:420,minHeight:420).font(DashboardType.body).defaultFocus($searchFocused,true)
+            .overlay(alignment:.leading) {
+                railOverlay
+            }
+        }.frame(minWidth:railPinned ? 624:468,minHeight:420).font(DashboardType.body).defaultFocus($searchFocused,true)
+        .background(DashboardSmoothScrollHost(enabled:store.smoothWheelEnabled).frame(width:1,height:1).allowsHitTesting(false))
         .task(id:input) {
             let request=input
             if !searching {hits=[];lastQuery="";return}
@@ -941,18 +1822,23 @@ struct PassiveHome: View {
                 store.start()
                 if selected==nil {searchFocused=true}
             }
-        }.onDisappear{if autoRefresh{store.stop()}}
+        }.onDisappear{recordSession(immediate:true);if autoRefresh{store.stop()}}
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)){_ in recordSession(immediate:true)}
+        .onChange(of:railPinned){_,_ in recordSession(immediate:true)}
+        .onChange(of:tab){_,_ in recordSession(immediate:true)}
+        .onChange(of:projectMediaModes){_,_ in recordSession(immediate:true)}
         .onChange(of:selected){old,new in
             if old != nil && old != new {
                 Task{await ThumbnailLoader.grid.purge();await ThumbnailLoader.gallery.purge()}
             }
         }
         .onChange(of:store.projects){_,new in
-            let available=Set(new.map(\.id))
-            if let selected,!available.contains(selected) {closePreview()}
-            projectTabs.reconcile(available)
-            projectMediaModes=projectMediaModes.filter{available.contains($0.key)}
-            if let previewProjectID,!new.contains(where:{$0.id==previewProjectID}) {closePreview()}
+            reconcileTabs(new)
+        }
+        // An empty first scan does not change projects from its initial [].
+        // Reconcile only after discovery, not on launch before roots are known.
+        .onChange(of:store.lastRefresh){old,new in
+            if old==nil,new != nil {reconcileTabs(store.projects)}
         }
         .overlay {
             if let project=previewProject, let file=document {
@@ -1042,13 +1928,13 @@ struct PassiveHome: View {
                 let sideWidth=max(0,(geometry.size.width-clockWidth-18)/2)
                 HStack(spacing:9){
                     HStack(spacing:6){
-                        if project != nil {Button{closePreview();projectTabs.home()} label:{Image(systemName:"chevron.left")}.help("All projects").accessibilityLabel("All projects")}
+                        if selected != nil {Button{selectRailTab(nil)} label:{Image(systemName:"chevron.left")}.help("All projects").accessibilityLabel("All projects")}
                         VStack(alignment:.leading,spacing:2){
                             ViewThatFits(in:.horizontal) {
                                 Text("Studio Dashboard").font(.system(size:22,weight:.bold,design:.rounded)).fixedSize(horizontal:true,vertical:false)
                                 Text("Dashboard").font(.system(size:19,weight:.bold,design:.rounded)).lineLimit(1).minimumScaleFactor(0.75)
                             }
-                            Text(project == nil ? "\(store.projects.count) projects · favourites first" : project!.name).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
+                            Text(showingHelp ? "Help & shortcuts" : (project?.name ?? "\(store.projects.count) projects · favourites first")).font(DashboardType.caption).foregroundStyle(palette.muted).lineLimit(1)
                         }
                     }.frame(width:sideWidth,alignment:.leading)
                     TimelineView(.everyMinute){ ctx in
@@ -1072,11 +1958,20 @@ struct PassiveHome: View {
                         .frame(width:sideWidth,alignment:.trailing)
                 }.frame(maxHeight:.infinity)
             }.frame(height:43)
-            if !projectTabs.ids.isEmpty {projectTabStrip}
-            if project == nil {
+            if selected == nil {
                 HStack(spacing:8) {
                     Image(systemName:"magnifyingglass").foregroundStyle(palette.muted)
-                    TextField("Search projects, files and documents",text:$search).textFieldStyle(.roundedBorder).font(DashboardType.body).controlSize(.large).focused($searchFocused)
+                    // The AppKit rounded field paints its native focus ring above sibling overlays.
+                    // Keep the native editable field and FocusState, but draw its rounded
+                    // border within the content layer so the solid floating rail occludes it.
+                    TextField("Search projects, files and documents",text:$search)
+                        .textFieldStyle(.plain).font(DashboardType.body).controlSize(.large)
+                        .focused($searchFocused).focusEffectDisabled()
+                        .padding(.horizontal,7).frame(height:27)
+                        .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7)
+                            .strokeBorder(searchFocused ? Color.accentColor:Color(nsColor:.separatorColor),lineWidth:searchFocused ? 2:1)
+                            .allowsHitTesting(false))
                     if searching {Button{search=""}label:{Image(systemName:"xmark.circle.fill")}.buttonStyle(.borderless).accessibilityLabel("Clear search")}
                     Toggle("Include history",isOn:Binding(get:{store.includeHistory},set:{store.setHistory($0)})).toggleStyle(.checkbox).font(DashboardType.caption)
                 }
@@ -1087,79 +1982,28 @@ struct PassiveHome: View {
         }.padding(13)
     }
 
-    // One lightweight tab strip over the shared store. Back returns home without
-    // closing a tab; the x closes only that tab and releases its saved state.
-    private var projectTabStrip:some View {
-        HStack(spacing:6) {
-            Button {
-                closePreview();projectTabs.home()
-            } label:{
-                Label("Home",systemImage:"house").font(DashboardType.caption.weight(.medium))
-                    .padding(.horizontal,9).frame(height:29)
-                    .foregroundStyle(palette.text)
-                    .background(selected == nil ? palette.text.opacity(0.14):Color.clear,in:RoundedRectangle(cornerRadius:6))
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityAddTraits(selected == nil ? [.isSelected]:[]).help("Return to the main dashboard")
-            Divider().frame(height:22)
-            ScrollViewReader { reader in
-                ScrollView(.horizontal) {
-                    HStack(spacing:5) {
-                        ForEach(projectTabs.ids,id:\.self){id in
-                            if let p=store.projects.first(where:{$0.id==id}) {
-                                HStack(spacing:4) {
-                                    Button {goToProject(p)} label:{
-                                        Label(p.name,systemImage:"folder").font(DashboardType.caption.weight(selected == id ? .semibold:.medium))
-                                            .lineLimit(1).frame(maxWidth:180,alignment:.leading)
-                                            .padding(.leading,8).frame(height:29).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).accessibilityLabel("Switch to "+p.name)
-                                        .accessibilityAddTraits(selected == id ? [.isSelected]:[]).help(p.name)
-                                    Button {
-                                        if selected==id {closePreview()}
-                                        projectTabs.close(id);projectMediaModes.removeValue(forKey:id)
-                                    } label:{
-                                        Image(systemName:"xmark").font(.system(size:10,weight:.semibold)).foregroundStyle(palette.muted)
-                                            .frame(width:24,height:29).contentShape(Rectangle())
-                                    }.buttonStyle(.plain).accessibilityLabel("Close "+p.name+" tab").help("Close tab")
-                                }.background(selected == id ? palette.text.opacity(0.14):palette.paper.opacity(0.7),in:RoundedRectangle(cornerRadius:6))
-                                    .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(selected == id ? palette.green.opacity(0.65):palette.line))
-                                    .id(id)
-                            }
-                        }
-                    }.padding(.vertical,1)
-                }.scrollIndicators(.hidden)
-                    .onChange(of:selected){_,id in if let id {reader.scrollTo(id,anchor:.trailing)}}
-                    .onAppear{if let selected {reader.scrollTo(selected,anchor:.trailing)}}
-            }
-        }.padding(4).background(palette.card,in:RoundedRectangle(cornerRadius:9))
-            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(palette.line))
-            .accessibilityElement(children:.contain).accessibilityLabel("Open projects")
+    private var railOverlay:some View {
+        let items:[DashboardRailItem]=projectTabs.ids.compactMap { id in
+            if id==DashboardTabSession.helpID{return .help}
+            guard let project=store.projects.first(where:{$0.id==id}) else{return nil}
+            return DashboardRailItem(project,custom:store.projectIconOverride(id))
+        }
+        return DashboardRailOverlay(items:items,selected:selected,pinned:Binding(get:{store.railPinned},set:{store.setRailPinned($0)}),
+                                    enabled:document == nil && gallery == nil && buildDetail == nil,
+                                    onSelect:selectRailTab,onClose:closeProjectTab,onStep:stepRailTab,
+                                    onReorder:{id,boundary in projectTabs.reorder(id,before:boundary);recordSession(immediate:true)})
     }
-
-    private var projectSourcesMenu:some View {
-        Menu {
-            Toggle("Discover Codex projects",isOn:Binding(get:{store.autoDiscoverCodex},set:{store.setAutoDiscoverCodex($0)}))
-            Button{store.addProjectFolder()}label:{Label("Add project folder…",systemImage:"folder.badge.plus")}
-            Button{store.addProjectFolder(collection:true)}label:{Label("Add project collection…",systemImage:"folder.fill.badge.plus")}
-            if !store.customFolders.isEmpty {
-                Menu("Remove project folder") {
-                    ForEach(store.customFolders,id:\.self){path in
-                        Button(path){store.removeProjectFolder(path)}
-                    }
-                }
-            }
-            if !store.collectionFolders.isEmpty {
-                Menu("Remove project collection") {
-                    ForEach(store.collectionFolders,id:\.self){path in
-                        Button(path){store.removeProjectFolder(path,collection:true)}
-                    }
-                }
-            }
-            Text(store.codexDiscoveryStatus)
-            Text("Also discovers folders in ~/Projects")
-        } label: {
-            Label("Project folders",systemImage:"folder.badge.gearshape").font(DashboardType.caption)
-        }.menuStyle(.borderlessButton).fixedSize()
-            .help("Choose project discovery sources and optional custom folders")
+    private func selectRailTab(_ id:String?) {
+        if id==DashboardTabSession.helpID {closePreview();projectTabs.open(DashboardTabSession.helpID);recordSession(immediate:true)}
+        else if let id,let project=store.projects.first(where:{$0.id==id}) {goToProject(project)}
+        else if id==nil {closePreview();projectTabs.home();recordSession(immediate:true)}
+    }
+    private func stepRailTab(_ step:Int) {
+        if let target=projectTabs.wheelDestination(step) {selectRailTab(target)}
+    }
+    private func closeProjectTab(_ id:String){
+        if selected==id {closePreview()}
+        projectTabs.close(id);projectMediaModes.removeValue(forKey:id);recordSession(immediate:true)
     }
 
     private var browseTabs:some View {
@@ -1256,6 +2100,10 @@ struct PassiveHome: View {
             .background(palette.green.opacity(0.10),in:Capsule())
             .contentShape(Capsule())
     }
+    private func projectIcon(_ p:LocalProject,size:CGFloat)->some View {
+        Image(nsImage:DashboardProjectIcons.image(DashboardRailItem(p,custom:store.projectIconOverride(p.id))))
+            .resizable().scaledToFit().frame(width:size,height:size).accessibilityHidden(true)
+    }
     func projectCard(_ p:LocalProject)->some View {
         let count=store.unread(p)
         // The primary button includes every pixel of the padded card. Separate
@@ -1263,7 +2111,7 @@ struct PassiveHome: View {
         return Button{goToProject(p)}label:{
             VStack(alignment:.leading,spacing:9){
                 HStack{
-                    Image(systemName:"folder.fill").font(.title2).foregroundStyle(palette.green)
+                    projectIcon(p,size:26)
                     Text(p.name).font(DashboardType.heading).lineLimit(2)
                     Spacer(minLength:2)
                     Color.clear.frame(width:25,height:25).accessibilityHidden(true)
@@ -1280,6 +2128,10 @@ struct PassiveHome: View {
         }.buttonStyle(.plain).accessibilityLabel("Open "+p.name)
             .overlay(alignment:.topTrailing){
                 star(p.id,name:p.name).padding(14)
+            }
+            .contextMenu {
+                Button("Choose project icon…"){store.chooseProjectIcon(p)}
+                if store.projectIconOverride(p.id) != nil {Button("Reset project icon"){store.resetProjectIcon(p.id)}}
             }
             .overlay(alignment:.bottomLeading){
                 if count != 0 {
@@ -1517,6 +2369,10 @@ struct PassiveHome: View {
     func detail(_ p:LocalProject)->some View {
         LazyVStack(alignment:.leading,spacing:15){
             HStack{
+                projectIcon(p,size:40).contextMenu{
+                    Button("Choose project icon…"){store.chooseProjectIcon(p)}
+                    if store.projectIconOverride(p.id) != nil{Button("Reset project icon"){store.resetProjectIcon(p.id)}}
+                }
                 VStack(alignment:.leading,spacing:4){
                     Text(p.name).font(DashboardType.title)
                     Text(p.root.path).font(DashboardType.caption).foregroundStyle(palette.muted).textSelection(.enabled)
@@ -1649,6 +2505,79 @@ struct BuildCard:View {
     }
 }
 
+/// Standard single macOS Settings scene. It shares the same store as the
+/// main Dashboard window so toolbar controls and settings never diverge.
+private struct DashboardSettings:View {
+    @ObservedObject var store:PassiveStore
+    private func explanation(_ text:String)->some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+    }
+    var body:some View {
+        TabView {
+            Form {
+                Section("Startup") {
+                    Toggle("Restore previous session on launch",isOn:Binding(get:{store.restoresSession},set:{store.setRestoresSession($0)}))
+                    explanation("Reopen your tabs, selected page and scroll positions. Turn off to start at Home. Your projects, favourites and test marks are unchanged.")
+                }
+                Section("Scrolling") {
+                    Toggle("Smooth mouse-wheel scrolling",isOn:Binding(get:{store.smoothWheelEnabled},set:{store.setSmoothWheelEnabled($0)}))
+                    explanation("Animate physical wheel notches in the page. Trackpad scrolling remains native, and Reduce Motion is respected.")
+                }
+            }.formStyle(.grouped)
+                .tabItem {Label("General",systemImage:"gearshape")}
+            Form {
+                Section("Theme") {
+                    Picker("Appearance",selection:Binding(get:{store.theme},set:{store.setTheme($0)})) {
+                        Text("Auto (System)").tag(DashboardTheme.auto)
+                        Text("Light").tag(DashboardTheme.light)
+                        Text("Dark").tag(DashboardTheme.dark)
+                    }.pickerStyle(.segmented)
+                    explanation("Auto follows the macOS appearance. This also updates the toolbar appearance menu.")
+                }
+                Section("Navigation") {
+                    Picker("Tab rail",selection:Binding(get:{store.railPinned},set:{store.setRailPinned($0)})) {
+                        Text("Auto-expand").tag(false);Text("Pinned").tag(true)
+                    }.pickerStyle(.segmented)
+                    explanation("Auto-expand opens the rail on hover. Pinned keeps the full rail visible. The pin button and this setting stay in sync.")
+                }
+            }.formStyle(.grouped)
+                .tabItem {Label("Appearance",systemImage:"circle.lefthalf.filled")}
+            Form {
+                Section("Discovery") {
+                    Toggle("Discover Codex projects",isOn:Binding(get:{store.autoDiscoverCodex},set:{store.setAutoDiscoverCodex($0)}))
+                    LabeledContent("Default collection") {
+                        Text(store.root.path).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                    explanation("Immediate subfolders of the default collection are always discovered. Codex discovery reads local registered roots only. \(store.codexDiscoveryStatus).")
+                }
+                Section("Project folders") {
+                    if store.customFolders.isEmpty {explanation("No additional project folders.")}
+                    ForEach(store.customFolders,id:\.self){path in folderRow(path,collection:false)}
+                    Button("Add project folder…"){store.addProjectFolder()}
+                }
+                Section("Project collections") {
+                    if store.collectionFolders.isEmpty {explanation("No additional collections.")}
+                    ForEach(store.collectionFolders,id:\.self){path in folderRow(path,collection:true)}
+                    Button("Add project collection…"){store.addProjectFolder(collection:true)}
+                    explanation("A collection contains immediate project folders. Removing a source only removes it from discovery, not from disk.")
+                }
+            }.formStyle(.grouped)
+                .tabItem {Label("Projects",systemImage:"folder")}
+        }.frame(width:560,height:430)
+    }
+    private func folderRow(_ path:String,collection:Bool)->some View {
+        HStack {
+            Text(path).lineLimit(2).textSelection(.enabled)
+            Spacer()
+            Button{store.removeProjectFolder(path,collection:collection)}label:{
+                Image(systemName:"minus.circle").foregroundStyle(.secondary)
+            }.buttonStyle(.borderless)
+                .accessibilityLabel("Remove "+path)
+                .help("Remove from discovery (keep files on disk)")
+        }
+    }
+}
+
 @main struct PassiveDashboard:App {
     @StateObject private var store=PassiveStore()
     init(){
@@ -1669,7 +2598,12 @@ struct BuildCard:View {
         }
     }
     var body:some Scene {
-        WindowGroup{PassiveHome(store:store).environment(\.colorScheme,store.resolvedScheme)}.defaultSize(width:900,height:720)
+        WindowGroup{
+            PassiveHome(store:store).environment(\.colorScheme,store.resolvedScheme)
+        }.defaultSize(width:900,height:720)
+        Settings {
+            DashboardSettings(store:store).environment(\.colorScheme,store.resolvedScheme)
+        }
     }
 }
 
