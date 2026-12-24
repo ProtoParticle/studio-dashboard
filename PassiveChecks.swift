@@ -3,6 +3,61 @@ import SQLite3
 
 enum PassiveChecks {
     struct Failure:Error,CustomStringConvertible {let description:String}
+    private static func reviewSnapshots(in base:URL)throws {
+        let fm=FileManager.default
+        let root=base.appendingPathComponent("Fictional Project"),storage=base.appendingPathComponent("private")
+        try fm.createDirectory(at:root,withIntermediateDirectories:true)
+        let status=root.appendingPathComponent("STATUS.md"),readme=root.appendingPathComponent("README.md")
+        let history=root.appendingPathComponent("HISTORY.md")
+        func put(_ text:String,to url:URL,stamp:Double)throws {
+            try Data(text.utf8).write(to:url)
+            try fm.setAttributes([.modificationDate:Date(timeIntervalSince1970:stamp)],ofItemAtPath:url.path)
+        }
+        func scan()->LocalProject {ProjectScanner.scanLocations([ProjectLocation(root:root.standardizedFileURL.resolvingSymlinksInPath())]).first!}
+        func check(_ ok:Bool,_ message:String)throws {if !ok{throw Failure(description:"review snapshot: "+message)}}
+        func visit(_ p:LocalProject,at stamp:Double)->ProjectVisit {ProjectVisit(date:Date(timeIntervalSince1970:stamp),files:ProjectVisit.current(p))}
+        try put("common\nold status\n",to:status,stamp:1000)
+        try put("readme\n",to:readme,stamp:1000)
+        try put("archived secret\n",to:history,stamp:1000)
+        let p1=scan(),v1=visit(p1,at:1100)
+        let store=ReviewSnapshotStore(directory:storage)
+        try check(store.capture(p1,visit:v1)==2,"only recognised current documents, not HISTORY")
+        try check(store.compare(p1.status!,project:p1,visit:v1 ) == .reviewUnchanged,"initial review identical")
+        try put("common\nfirst edit\n",to:status,stamp:1200)
+        try put("common\nfinal edit\nextra\n",to:status,stamp:1300)
+        let p2=scan(),v2=visit(p2,at:1400)
+        let reopened=ReviewSnapshotStore(directory:storage)
+        let diff=reopened.compare(p2.status!,project:p2,visit:v1)
+        try check(diff.lines?.contains("-old status")==true && diff.lines?.contains("+final edit")==true && diff.lines?.contains("+extra")==true && diff.lines?.contains("+first edit")==false,"cumulative untracked file diff persisted on disk")
+        try check(LocalGitChanges.load(p2.status!,under:root ) == .noRepository,"Git availability independent of review snapshot")
+        let migration=ReviewSnapshotStore(directory:base.appendingPathComponent("migration"))
+        try check(migration.capture(p2,visit:v1)==1,"migration seeds only unchanged files")
+        try check(migration.compare(p2.status!,project:p2,visit:v1 ) == .noReviewSnapshot,"no invented historical bytes")
+        try check(migration.compare(p2.documents.first{$0.name=="README.md"}!,project:p2,visit:v1 ) == .reviewUnchanged,"unchanged document seeded during migration")
+        try check(reopened.capture(p2,visit:v2)==2 && reopened.compare(p2.status!,project:p2,visit:v2 ) == .reviewUnchanged,"new review advances baseline")
+        try check(reopened.compare(p2.status!,project:p2,visit:v1 ) == .noReviewSnapshot,"stale metadata never compares to a different snapshot")
+        try put("common\nfinal edit\nextra\n",to:status,stamp:1500)
+        let p3=scan()
+        try check(reopened.compare(p3.status!,project:p3,visit:v2 ) == .reviewUnchanged,"metadata-only edit reports no text changes")
+        let oversize=root.appendingPathComponent("GOALS.md")
+        try Data(repeating:65,count:ReviewSnapshotStore.documentLimit+1).write(to:oversize)
+        let bad=root.appendingPathComponent("BRIEF.md")
+        try Data([0,1,2,3]).write(to:bad)
+        let p4=scan(),v4=visit(p4,at:1600)
+        try check(reopened.capture(p4,visit:v4)==2,"oversize and non-text excluded")
+        try check(reopened.compare(p4.documents.first{$0.name=="GOALS.md"}!,project:p4,visit:v4 ) == .noReviewSnapshot,"oversize has no false comparison")
+        let tight=ReviewSnapshotStore(directory:base.appendingPathComponent("tight"),capacity:4096,maxEntries:1)
+        tight.capture(p4,visit:v4)
+        let results=[p4.status!,p4.documents.first{$0.name=="README.md"}!].map{tight.compare($0,project:p4,visit:v4)}
+        try check(results.filter{$0 == .reviewUnchanged}.count==1 && results.filter{$0 == .noReviewSnapshot}.count==1,"entry cap evicts oldest without wrong baseline")
+        let tiny=ReviewSnapshotStore(directory:base.appendingPathComponent("tiny"),capacity:1,maxEntries:512)
+        try check(tiny.capture(p4,visit:v4)==0,"byte cap refuses even one oversized record")
+        let statusBefore=try Data(contentsOf:status)
+        reopened.clear()
+        let statusAfter=try Data(contentsOf:status)
+        try check(reopened.compare(p4.status!,project:p4,visit:v4 ) == .noReviewSnapshot && statusAfter==statusBefore,"clear affects only stored snapshots")
+        print("Review snapshots: cumulative, non-Git, migration, metadata-only, limits and clearance passed")
+    }
     static func run() throws {
         let fm=FileManager.default
         let base=fm.temporaryDirectory.appendingPathComponent("passive-dashboard-tests-"+UUID().uuidString,isDirectory:true)
@@ -12,6 +67,7 @@ enum PassiveChecks {
         func put(_ value:String,_ u:URL)throws{try Data(value.utf8).write(to:u)}
         func check(_ test:Bool,_ message:String)throws{if !test{throw Failure(description:message)}}
         try gitChanges(in:base.appendingPathComponent("git-diff"))
+        try reviewSnapshots(in:base.appendingPathComponent("review-snapshot-tests"))
         let previewMinimum=CGSize(width:360,height:300),previewContainer=CGSize(width:1200,height:900)
         let initialSize=CGSize(width:850,height:850)
         let initialPreview=PreviewSizing.size(initialSize,minimum:previewMinimum,in:previewContainer,maximised:false)
@@ -248,7 +304,7 @@ enum PassiveChecks {
         try check(changes.first(where:{$0.entry.file.name=="extra.png"})?.kind == .new,"new media identified by path")
         try check(changes.first(where:{$0.entry.file.name=="Main.app"})?.kind == .updated,"same-version rebuild identified as updated")
         try check(zip(changes,changes.dropFirst()).allSatisfy{$0.entry.file.modified >= $1.entry.file.modified},"changed files newest first")
-        try check(changes.allSatisfy{$0.opensGitChanges == ($0.kind == .updated && $0.entry.kind == .document)},"only updated documents request Git mode from the badge")
+        try check(changes.allSatisfy{$0.opensReviewChanges == ($0.kind == .updated && $0.entry.kind == .document)},"only updated documents request review comparison from the badge")
         let outline=LocalGitChanges.Outline(["@@ -1 +1 @@", "-old", "+new", " unchanged", "@@ -7 +7 @@", "+other", "Preview limited to some lines."])
         try check(outline.additions==2 && outline.removals==1 && outline.hunks==[0,4] && outline.truncated,"diff counts and hunk positions")
         try check(reloaded.changeList(in:more)==changes,"reading list does not acknowledge changes")
@@ -434,6 +490,22 @@ enum PassiveChecks {
         try git("add","STATUS.md","README.md","BRIEF.md","GOALS.md")
         try git("commit","-qm","Initial fixture")
         try check(read("STATUS.md") == .clean,"clean")
+        let reviewProject=ProjectScanner.scanLocations([ProjectLocation(root:repo)]).first!
+        let reviewVisit=ProjectVisit(date:Date(),files:ProjectVisit.current(reviewProject))
+        let reviewStore=ReviewSnapshotStore(directory:repo.deletingLastPathComponent().appendingPathComponent("review-cache"))
+        try check(reviewStore.capture(reviewProject,visit:reviewVisit)>=2,"review snapshot captures tracked text")
+        try write("README.md","B\n")
+        try git("add","README.md")
+        try git("commit","-qm","First README update")
+        try write("README.md","C\n")
+        try git("add","README.md")
+        try git("commit","-qm","Second README update")
+        let laterProject=ProjectScanner.scanLocations([ProjectLocation(root:repo)]).first!
+        let reviewedREADME=laterProject.documents.first{$0.name=="README.md"}!
+        let cumulative=reviewStore.compare(reviewedREADME,project:laterProject,visit:reviewVisit)
+        try check(cumulative.lines?.contains("-A")==true && cumulative.lines?.contains("+C")==true && cumulative.lines?.contains("-B")==false,"review diff spans multiple commits")
+        try check(read("README.md") == .clean && read("README.md",.latestCommit).lines?.contains("-B")==true,"Git bases remain separate")
+
         guard case .committed(let rootID,let rootLines)=read("STATUS.md",.latestCommit) else {throw Failure(description:"Git changes: initial commit history")}
         try check(rootID.count==10 && rootLines.contains("+Old line") && !rootLines.contains("-Old line"),"initial commit diff")
         try write("STATUS.md","Latest committed line\nShared line\n")

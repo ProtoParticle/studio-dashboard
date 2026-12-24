@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.20.1 — review-to-review comparisons and search focus
+
+- Compare updated documents against their last reviewed text, including untracked files and cumulative edits across commits. Separate explicit Git comparison modes.
+- Bounded private local review snapshots, honest unavailable states and Settings control to clear saved text; no project writes or AI.
+- Search starts unfocused and clicking away dismisses its focus outline without clearing the query.
+- Added regression checks for review baseline migration, cumulative changes, cache limits and clearance.
+
 ## 0.20.0 — vertical workspace, session restoration and Settings
 
 - Native vertical icon rail with hover expansion/pin, drag reordering, adjacent wheel navigation, middle-click closure and keyboard shortcuts; the Home tab remains fixed.

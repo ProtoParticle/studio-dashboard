@@ -47,7 +47,7 @@ To build without installing, use `sh build.sh`. The output identifies the staged
 
 ## Optional prebuilt preview ZIP
 
-If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.20.0-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
+If a prebuilt ZIP is offered on the GitHub Releases page, download `Studio-Dashboard-v0.20.1-macOS-universal.zip` and its `SHA256SUMS.txt` from that same release. In the download folder, run:
 
 ```sh
 shasum -a 256 -c SHA256SUMS.txt
@@ -71,7 +71,7 @@ There is no manual refresh button and no agent integration. While Dashboard is o
 
 ### Reviewing changes
 
-Click a green new/changed badge to open the project's expanded change list. Normal project navigation shows its compact list. Changes stay pending until you choose **Mark all as seen**; this does not mark a build tested. See [review new and updated files](README.md#review-new-and-updated-files).
+Click a green new/changed badge to open the project's expanded change list. Normal project navigation shows its compact list. Changes stay pending until you choose **Mark all as seen**; this does not mark a build tested. It saves eligible current document text so later changes can be compared with this review. See [review new and updated files](README.md#review-new-and-updated-files).
 
 ### Project tabs, browsing and previews
 
@@ -87,7 +87,7 @@ The `install.sh` convenience script is intentionally a first-install tool: it re
 
 ## Uninstalling
 
-Quit the app and move its app bundle to Trash. Your project files stay untouched. SQLite temporary search storage is disposed of when the database closes. Local preferences may remain in macOS UserDefaults; uninstalling does not delete or edit your actual projects or Codex data.
+To remove private review-text copies first, use Settings → General → Clear saved text snapshots. Quit the app and move its app bundle to Trash. The snapshot directory is under the app’s own Application Support folder; any retained local preferences and snapshots are not project files. Your project files stay untouched. SQLite temporary search storage is disposed of when the database closes. Local preferences may remain in macOS UserDefaults; uninstalling does not delete or edit your actual projects or Codex data.
 
 ## Troubleshooting
 
@@ -98,6 +98,6 @@ Quit the app and move its app bundle to Trash. Your project files stay untouched
 - **Binary blocked by macOS:** build locally with the source instructions. Do not disable macOS security protections.
 - **Build fails:** report the macOS version, Intel/Apple Silicon, Swift version (`swiftc --version`), and relevant error text with personal paths or tokens removed. Never include registry databases, chat logs, real project documents or secrets.
 
-### Git document comparisons
+### Document comparisons
 
-The optional comparison view requires the system Git executable and a local Git repository with tracked text documents. No remote or account is required. If a document is untracked or history is unavailable, use Show document to read it normally. The app does not initialise repositories, modify the index, or retrieve missing history.
+Since last review works with or without Git once a previous text baseline exists. For older changes without a saved baseline, use Show document, then Mark all as seen when ready to establish a new baseline. Settings → General can clear the bounded local text cache. The optional Git modes require system Git and local tracked history. No remote or account is required; the app does not initialise repositories, modify the index or retrieve missing history.

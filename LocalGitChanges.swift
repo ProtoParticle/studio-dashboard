@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 
 /// On-demand comparison of one tracked UTF-8 document. Read Git objects, not
 /// worktree diff drivers or filters; compare bounded copies outside the repo.
@@ -6,7 +8,7 @@ enum LocalGitChanges {
     private static let limit = 512 * 1024
     enum Basis { case working, latestCommit }
     enum Result: Equatable, Sendable {
-        case patch([String]), committed(String,[String]), emptyAddition, clean, noHistory, noTextChanges, parentUnavailable, untracked, noRepository, missing, unsupported, tooLarge, failed
+        case patch([String]), committed(String,[String]), emptyAddition, clean, noHistory, noTextChanges, parentUnavailable, untracked, noRepository, missing, unsupported, tooLarge, failed, noReviewSnapshot, reviewUnchanged, reviewUnavailable
         var lines: [String]? {switch self {case .patch(let lines),.committed(_,let lines):lines;default:nil}}
         var explanation: String {
             switch self {
@@ -17,9 +19,12 @@ enum LocalGitChanges {
             case .missing: "The working file no longer exists or cannot be opened safely."
             case .unsupported: "Changes are only shown for plain UTF-8 text files."
             case .tooLarge: "This file or its diff exceeds the preview limit."
-            case .failed: "Git could not read this file’s changes."
+            case .failed: "The local comparison could not be generated."
             case .noHistory: "No commit affecting this path was found in available history."
             case .noTextChanges: "The latest commit affecting this path has no text edits."
+            case .noReviewSnapshot: "No previous text snapshot is available. The file may have changed before snapshots were enabled, been too large, or been evicted. Mark all as seen to establish the next review baseline, or choose a Git comparison if tracked."
+            case .reviewUnchanged: "The reviewed and current text are identical. The file metadata may have changed."
+            case .reviewUnavailable: "The current document could not be read safely for this review comparison. Try Refresh or Show document."
             case .parentUnavailable: "The previous revision is not available locally."
             case .patch,.committed: ""
             }
@@ -65,7 +70,7 @@ enum LocalGitChanges {
         }
         return (process.terminationStatusAfterExit(),data)
     }
-    private static func text(_ data: Data) -> String? {
+    static func text(_ data: Data) -> String? {
         guard !data.contains(where:{ $0 < 32 && ![9,10,13].contains($0) || $0 == 127 }) else { return nil }
         return String(data:data,encoding:.utf8)
     }
@@ -100,6 +105,15 @@ enum LocalGitChanges {
         let rows=Array(lines.prefix(12000)) + (lines.count>12000 ? ["Preview limited to the first 12,000 lines."] : [])
         if let commit {return .committed(String(commit.prefix(10)),rows)}
         return .patch(rows)
+    }
+    /// A literal comparison of two already bounded, local text revisions.
+    static func reviewed(_ before:Data,_ after:Data)->Result {
+        guard before.count<=limit,after.count<=limit else{return .tooLarge}
+        guard text(before) != nil,text(after) != nil else{return .unsupported}
+        if before==after{return .reviewUnchanged}
+        do {return try patch(before,after)}
+        catch GitError.outputLimit{return .tooLarge}
+        catch{return .failed}
     }
     private static func latest(_ relative:String, head:String, root:URL) throws -> Result {
         let (logCode, output)=try git(["log","--first-parent","--no-show-signature","--no-notes","-1","--format=%H",head,"--",relative],at:root,cap:128)
@@ -171,5 +185,152 @@ private extension Process {
     func terminationStatusAfterExit() -> Int32 {
         waitUntilExit()
         return terminationStatus
+    }
+}
+
+/// One local, bounded text revision per recognised current document. No Git
+/// edits, network, media copies, background service or persistent RAM index.
+/// All calls from the UI run on a utility task; lock serialises snapshot access.
+final class ReviewSnapshotStore:@unchecked Sendable {
+    static let documentLimit=512*1024
+    static let storageLimit=32*1024*1024
+    static let maximumEntries=512
+    static var defaultDirectory:URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support",isDirectory:true)
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "StudioDashboard",isDirectory:true)
+            .appendingPathComponent("ReviewSnapshots-v1",isDirectory:true)
+    }
+    private struct Record:Codable {
+        let fingerprint:String
+        let reviewed:Date
+        let data:Data
+    }
+    private struct Item {
+        let url:URL
+        let bytes:Int
+        let date:Date
+    }
+    private let directory:URL
+    private let capacity:Int
+    private let maxEntries:Int
+    private let lock=NSLock()
+    private let fm=FileManager.default
+    init(directory:URL=ReviewSnapshotStore.defaultDirectory,capacity:Int=ReviewSnapshotStore.storageLimit,
+         maxEntries:Int=ReviewSnapshotStore.maximumEntries) {
+        self.directory=directory;self.capacity=max(0,capacity);self.maxEntries=max(0,maxEntries)
+    }
+    private static func relative(_ file:LocalFile,project:LocalProject)->String? {
+        let root=project.root.standardizedFileURL
+        guard file.url.deletingLastPathComponent().standardizedFileURL.path==root.path,
+              ProjectScanner.documentNames.contains(where:{$0.caseInsensitiveCompare(file.name) == .orderedSame}),file.name.uppercased() != "HISTORY.MD",
+              ProjectScanner.safe(file.url,under:root) else{return nil}
+        return file.name
+    }
+    private func location(_ relative:String,project:LocalProject)->URL {
+        let digest=SHA256.hash(data:Data((project.id+"\u{0}"+relative).utf8))
+        return directory.appendingPathComponent(digest.map{String(format:"%02x",$0)}.joined()+".snapshot")
+    }
+    private func prepareDirectory()->Bool {
+        do {
+            try fm.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let values=try directory.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+            guard values.isDirectory==true,values.isSymbolicLink != true else{return false}
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:directory.path)
+            return true
+        }catch{return false}
+    }
+    private func managedItems()->[Item] {
+        guard let dir=try? directory.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
+              dir.isDirectory==true,dir.isSymbolicLink != true else{return []}
+        let urls=(try? fm.contentsOfDirectory(at:directory,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey],options:[.skipsHiddenFiles])) ?? []
+        return urls.compactMap{u in
+            let stem=u.deletingPathExtension().lastPathComponent
+            guard u.pathExtension=="snapshot",stem.count==64,stem.utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
+                  let v=try? u.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]),
+                  v.isRegularFile==true,v.isSymbolicLink != true,let bytes=v.fileSize else{return nil}
+            return Item(url:u,bytes:bytes,date:v.contentModificationDate ?? .distantPast)
+        }.sorted{($0.date,$0.url.path)<($1.date,$1.url.path)}
+    }
+    private func readRecord(_ url:URL)->Record? {
+        guard let dir=try? directory.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
+              dir.isDirectory==true,dir.isSymbolicLink != true,
+              let v=try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+              v.isRegularFile==true,v.isSymbolicLink != true,
+              (v.fileSize ?? Int.max)<=Self.documentLimit+4096 else{return nil}
+        let fd=open(url.path,O_RDONLY|O_NOFOLLOW)
+        guard fd>=0 else{return nil}
+        let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer{try? handle.close()}
+        guard let bytes=try? handle.read(upToCount:Self.documentLimit+4097),
+              bytes.count<=Self.documentLimit+4096,
+              let record=try? PropertyListDecoder().decode(Record.self,from:bytes),
+              record.data.count<=Self.documentLimit,LocalGitChanges.text(record.data) != nil else{return nil}
+        return record
+    }
+    private func currentMetadata(_ file:LocalFile,project:LocalProject)->LocalFile? {
+        ProjectScanner.file(URL(fileURLWithPath:file.id),under:project.root.standardizedFileURL)
+    }
+    private func readCurrent(_ file:LocalFile,project:LocalProject,expected:String?=nil)->Data? {
+        guard Self.relative(file,project:project) != nil,
+              let before=currentMetadata(file,project:project),before.bytes<=Self.documentLimit,
+              expected==nil || ProjectVisit.fingerprint(before)==expected else{return nil}
+        let fd=open(file.id,O_RDONLY|O_NOFOLLOW)
+        guard fd>=0 else{return nil}
+        let handle=FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+        defer{try? handle.close()}
+        guard let data=try? handle.read(upToCount:Self.documentLimit+1) ?? Data(),
+              data.count<=Self.documentLimit,data.count==before.bytes,LocalGitChanges.text(data) != nil,
+              let after=currentMetadata(file,project:project),
+              ProjectVisit.fingerprint(after)==ProjectVisit.fingerprint(before) else{return nil}
+        return data
+    }
+    private func write(_ record:Record,to url:URL)->Bool {
+        let encoder=PropertyListEncoder();encoder.outputFormat = .binary
+        guard let data=try? encoder.encode(record),data.count<=capacity,maxEntries>0,prepareDirectory() else{return false}
+        var items=managedItems().filter{$0.url.path != url.path}
+        var total=items.reduce(0){$0+$1.bytes}
+        while !items.isEmpty && (total+data.count>capacity || items.count+1>maxEntries) {
+            let oldest=items.removeFirst()
+            do{try fm.removeItem(at:oldest.url);total-=oldest.bytes}catch{return false}
+        }
+        guard total+data.count<=capacity,items.count+1<=maxEntries else{return false}
+        do {
+            // Same-directory atomic replacement. The enclosing directory is 0700.
+            try data.write(to:url,options:.atomic)
+            try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+            return true
+        }catch{return false}
+    }
+    /// Preserve exact prior review metadata. During the one-time migration, only
+    /// unchanged files can be seeded; never backdate a newly modified file.
+    @discardableResult func capture(_ project:LocalProject,visit:ProjectVisit)->Int {
+        lock.lock();defer{lock.unlock()}
+        var saved=0
+        for file in project.documents {
+            guard let relative=Self.relative(file,project:project),let expected=visit.files[ProjectVisit.key(file,in:project)] else{continue}
+            let url=location(relative,project:project)
+            if let old=readRecord(url) {
+                if old.fingerprint==expected {saved+=1;continue}
+                if old.reviewed>visit.date {continue}
+            }
+            guard let bytes=readCurrent(file,project:project,expected:expected) else{continue}
+            if write(Record(fingerprint:expected,reviewed:visit.date,data:bytes),to:url){saved+=1}
+        }
+        return saved
+    }
+    func compare(_ file:LocalFile,project:LocalProject,visit:ProjectVisit?)->LocalGitChanges.Result {
+        guard let relative=Self.relative(file,project:project),let expected=visit?.files[ProjectVisit.key(file,in:project)] else{return .noReviewSnapshot}
+        lock.lock()
+        let record=readRecord(location(relative,project:project))
+        lock.unlock()
+        guard let record,record.fingerprint==expected else{return .noReviewSnapshot}
+        guard let after=readCurrent(file,project:project) else{return .reviewUnavailable}
+        return LocalGitChanges.reviewed(record.data,after)
+    }
+    /// Used only for explicit privacy cleanup; leave badge metadata untouched.
+    func clear() {
+        lock.lock();defer{lock.unlock()}
+        for item in managedItems(){try? fm.removeItem(at:item.url)}
     }
 }

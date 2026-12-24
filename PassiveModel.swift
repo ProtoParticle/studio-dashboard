@@ -177,16 +177,20 @@ struct BuildReview: Codable, Equatable, Sendable {
     let stamp:String
     let tested:Date
 }
-struct ProjectVisit: Codable, Equatable {
+struct ProjectVisit: Codable, Equatable, Sendable {
     let date:Date
     let files:[String:String]
     static func fingerprint(_ file:LocalFile)->String {
         "\(file.modified.timeIntervalSinceReferenceDate)|\(file.bytes)|"+(file.build?.stamp ?? "")
     }
+    // Retain the exact historical badge key encoding for existing preferences.
+    static func key(_ file:LocalFile,in project:LocalProject)->String {
+        String(file.id.dropFirst(project.id.count+1))
+    }
     static func current(_ project:LocalProject)->[String:String] {
         var result=[String:String]()
         for file in project.documents.filter({$0.name.uppercased() != "HISTORY.MD"}) + project.builds + project.media {
-            let relative=String(file.id.dropFirst(project.id.count+1))
+            let relative=key(file,in:project)
             result[relative]=fingerprint(file)
         }
         return result
@@ -207,6 +211,8 @@ struct DashboardPreferences: Codable, Equatable {
     var reviews:[String:BuildReview]=[:]
     // Optional for backwards-compatible decoding of v0.17 preferences.
     var visits:[String:ProjectVisit]? = nil
+    // One-time migration marker; actual document bytes are kept separately, never in preferences.
+    var reviewSnapshotSchema:Int? = nil
     var theme:DashboardTheme? = nil
     var discoverCodex:Bool? = nil
     var customProjectPaths:[String]? = nil
@@ -233,7 +239,7 @@ struct DashboardPreferences: Codable, Equatable {
         let baseline=visits?[project.id]?.files ?? [:]
         let current=ProjectVisit.current(project)
         return RecentFile.entries([project]).compactMap { entry in
-            let relative=String(entry.file.id.dropFirst(project.id.count+1))
+            let relative=ProjectVisit.key(entry.file,in:project)
             guard let stamp=current[relative],baseline[relative] != stamp else{return nil}
             return ProjectFileChange(entry:entry,kind:baseline[relative]==nil ? .new:.updated)
         }
@@ -273,7 +279,7 @@ struct ProjectFileChange:Identifiable,Equatable,Sendable {
     let entry:RecentFile
     let kind:ProjectChangeKind
     var id:String {entry.id}
-    var opensGitChanges:Bool {kind == .updated && (entry.kind == .document || entry.kind == .history)}
+    var opensReviewChanges:Bool {kind == .updated && (entry.kind == .document || entry.kind == .history)}
 }
 struct RecentFile:Identifiable,Equatable,Sendable {
     let projectID:String

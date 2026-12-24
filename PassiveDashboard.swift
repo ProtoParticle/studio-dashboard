@@ -123,7 +123,59 @@ extension View {
     func markTested(_ file:LocalFile){preferences.mark(file);preferences.save()}
     func clearTested(_ file:LocalFile){preferences.reviews.removeValue(forKey:file.id);preferences.save()}
     func reviewState(_ file:LocalFile)->BuildReviewState {preferences.state(file)}
-    func markChangesSeen(_ project:LocalProject) {preferences.view(project);preferences.save()}
+    let reviewSnapshots=ReviewSnapshotStore()
+    @Published private(set) var snapshotBootstrapping=false
+    @Published private(set) var reviewingProjects=Set<String>()
+    @Published private(set) var clearingSnapshots=false
+    var snapshotsBusy:Bool {snapshotBootstrapping || !reviewingProjects.isEmpty || clearingSnapshots}
+    func reviewVisit(_ project:LocalProject)->ProjectVisit? {preferences.visits?[project.id]}
+    private func initializeReviewSnapshots(_ projects:[LocalProject]) {
+        guard !projects.isEmpty else{return}
+        if preferences.visits==nil {preferences.initializeVisits(projects);preferences.save()}
+        guard preferences.reviewSnapshotSchema==nil,!snapshotBootstrapping else{return}
+        // One bounded migration only. Seed documents that still match their old
+        // review metadata; don't invent a baseline for already-updated files.
+        let visits=preferences.visits ?? [:]
+        let candidates=projects.sorted{($0.modified ?? .distantPast)>($1.modified ?? .distantPast)}
+        let snapshots=reviewSnapshots
+        snapshotBootstrapping=true
+        Task {
+            await Task.detached(priority:.utility) {
+                var remaining=ReviewSnapshotStore.storageLimit,slots=ReviewSnapshotStore.maximumEntries
+                for project in candidates {
+                    guard let visit=visits[project.id] else{continue}
+                    let eligible=project.documents.filter{$0.name.uppercased() != "HISTORY.MD" && $0.bytes<=ReviewSnapshotStore.documentLimit && visit.files[ProjectVisit.key($0,in:project)]==ProjectVisit.fingerprint($0)}
+                    let bytes=eligible.reduce(0){$0+$1.bytes+1024}
+                    guard bytes<=remaining,eligible.count<=slots else{continue}
+                    snapshots.capture(project,visit:visit)
+                    remaining-=bytes;slots-=eligible.count
+                    if slots<=0 || remaining<=0{break}
+                }
+            }.value
+            preferences.reviewSnapshotSchema=1;preferences.save();snapshotBootstrapping=false
+        }
+    }
+    func markChangesSeen(_ project:LocalProject) {
+        guard !snapshotBootstrapping,!clearingSnapshots,!reviewingProjects.contains(project.id) else{return}
+        let visit=ProjectVisit(date:Date(),files:ProjectVisit.current(project)),snapshots=reviewSnapshots
+        reviewingProjects.insert(project.id)
+        Task {
+            // A document modified during capture remains changed against this
+            // exact acknowledgement, and we never attach stale bytes to it.
+            _ = await Task.detached(priority:.utility){snapshots.capture(project,visit:visit)}.value
+            preferences.view(project,at:visit.date);preferences.reviewSnapshotSchema=1;preferences.save()
+            reviewingProjects.remove(project.id)
+        }
+    }
+    func clearReviewSnapshots() {
+        guard !snapshotsBusy else{return}
+        clearingSnapshots=true
+        let snapshots=reviewSnapshots
+        Task {
+            await Task.detached(priority:.utility){snapshots.clear()}.value
+            clearingSnapshots=false
+        }
+    }
     func unread(_ project:LocalProject)->Int? {preferences.changes(in:project)}
     func changeList(_ project:LocalProject)->[ProjectFileChange] {preferences.changeList(in:project)}
     var reviewQueue:[RecentFile] {preferences.reviewQueue(recent)}
@@ -196,7 +248,18 @@ extension View {
         }
     }
     func setHistory(_ on:Bool){guard includeHistory != on else{return};includeHistory=on;rebuildIndex()}
-    init(root:URL=ProjectScanner.defaultRoot) { self.root=root }
+    private let fixtureOnly:Bool
+    init(root:URL=ProjectScanner.defaultRoot,fixtureOnly:Bool=false) { self.root=root;self.fixtureOnly=fixtureOnly }
+    #if DASHBOARD_TEST_BUILD
+    func loadRailFixture() {
+        let sources=ProjectDiscovery.discover(container:root,auto:false,custom:customFolders,collections:collectionFolders)
+        projects=ProjectScanner.scanLocations(sources)
+        recent=RecentFile.entries(projects)
+        initializeReviewSnapshots(projects)
+        lastRefresh=Date()
+        codexDiscoveryStatus="Test fixture · registry not read"
+    }
+    #endif
     var autoDiscoverCodex:Bool {preferences.discoverCodex ?? true}
     var customFolders:[String] {preferences.customProjectPaths ?? []}
     var collectionFolders:[String] {preferences.projectCollectionPaths ?? []}
@@ -274,6 +337,9 @@ extension View {
         }
     }
     func refresh(git:Bool=false) {
+        #if DASHBOARD_TEST_BUILD
+        if fixtureOnly {loadRailFixture();return}
+        #endif
         syncSystemAppearance()
         guard !refreshing else {refreshPending=true;return}
         refreshing=true
@@ -283,7 +349,7 @@ extension View {
             let found=await discovery()
             let result=await Task.detached(priority:.utility){ProjectScanner.scanLocations(found.locations,previous:previous,checkGit:git)}.value
             currentLocations=found.locations;currentCollectionRoots=found.collections;synchronizeWatchers(found.locations,collections:found.collections)
-            if !result.isEmpty && preferences.visits==nil {preferences.initializeVisits(result);preferences.save()}
+            initializeReviewSnapshots(result)
             if projects != result { projects=result;recent=RecentFile.entries(result);rebuildIndex() }
             lastRefresh=Date(); refreshing=false
             if refreshPending {refreshPending=false;changedOnDisk()}
@@ -333,22 +399,25 @@ struct ProjectDocument: View {
     @FocusState private var findFocused:Bool
     @PassiveState private var showingChanges:Bool
     @PassiveState private var hasOpenedDocument:Bool
-    @PassiveState private var automaticHistory:Bool
     let changeEntry:Bool
     @PassiveState private var selectedHunk:Int? = nil
     @PassiveState private var diffOutline:LocalGitChanges.Outline? = nil
     @PassiveState private var gitChanges:LocalGitChanges.Result? = nil
     @PassiveState private var changeRefresh=0
-    @PassiveState private var gitBasis=LocalGitChanges.Basis.working
+    private enum ComparisonBasis:String,CaseIterable {case review="Since last review",working="Git: Working vs HEAD",latest="Git: Latest commit"}
+    @PassiveState private var comparisonBasis=ComparisonBasis.review
+    let reviewVisit:ProjectVisit?
+    let reviewSnapshots:ReviewSnapshotStore
+    private struct ComparisonInput:Equatable {let basis:ComparisonBasis;let refresh:Int;let file:LocalFile;let visit:ProjectVisit?}
+    private var comparisonInput:ComparisonInput {ComparisonInput(basis:comparisonBasis,refresh:changeRefresh,file:file,visit:reviewVisit)}
     private struct DocumentLoad:Equatable {let file:LocalFile;let needed:Bool}
     private struct FindInput:Equatable {let query:String;let revision:Int}
     private var findInput:FindInput {FindInput(query:findQuery,revision:documentRevision)}
-    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false,maximised:Bool=false,toggleMaximise:@escaping ()->Void={}){
+    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false,reviewVisit:ProjectVisit?=nil,reviewSnapshots:ReviewSnapshotStore=ReviewSnapshotStore(),maximised:Bool=false,toggleMaximise:@escaping ()->Void={}){
         self.file=file;self.project=project;self.palette=palette;self.done=done;self.openProject=openProject
-        self.changeEntry=changeEntry;self.maximised=maximised;self.toggleMaximise=toggleMaximise
+        self.changeEntry=changeEntry;self.reviewVisit=reviewVisit;self.reviewSnapshots=reviewSnapshots;self.maximised=maximised;self.toggleMaximise=toggleMaximise
         _showingChanges=PassiveState(wrappedValue:changeEntry)
         _hasOpenedDocument=PassiveState(wrappedValue:!changeEntry)
-        _automaticHistory=PassiveState(wrappedValue:changeEntry)
         _findQuery=PassiveState(wrappedValue:query)
     }
     private var isFinding:Bool {!LocalSearch.words(appliedFindQuery).isEmpty}
@@ -398,23 +467,32 @@ struct ProjectDocument: View {
     }
     private var changesPane:some View {
         VStack(alignment:.leading,spacing:10) {
+            ViewThatFits(in:.horizontal) {
+                Picker("Compare",selection:$comparisonBasis){
+                    ForEach(ComparisonBasis.allCases,id:\.self){basis in Text(basis.rawValue).tag(basis)}
+                }.pickerStyle(.segmented).labelsHidden().fixedSize(horizontal:true,vertical:false).accessibilityLabel("Comparison basis")
+                Picker("Compare",selection:$comparisonBasis){
+                    ForEach(ComparisonBasis.allCases,id:\.self){basis in Text(basis.rawValue).tag(basis)}
+                }.pickerStyle(.menu).accessibilityLabel("Comparison basis")
+            }
             HStack(spacing:8) {
                 VStack(alignment:.leading,spacing:2) {
-                    Text(gitBasis == .working ? "Working file vs. HEAD" : "Latest commit vs. its first parent").font(DashboardType.subheading)
-                    Text(gitBasis == .working ? "Includes staged and unstaged edits." : "Latest commit affecting this path. Renamed paths appear as additions.")
-                        .font(DashboardType.caption).foregroundStyle(palette.muted)
-                    if case .committed(let id,_) = gitChanges { Text("Commit " + id).font(DashboardType.caption.monospacedDigit()).foregroundStyle(palette.muted) }
+                    switch comparisonBasis {
+                    case .review:
+                        Text("Current document vs. last review").font(DashboardType.subheading)
+                        if let reviewVisit {Text("Reviewed "+reviewVisit.date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)}
+                        else {Text("No previous review recorded.").font(DashboardType.caption).foregroundStyle(palette.muted)}
+                    case .working:
+                        Text("Working file vs. HEAD").font(DashboardType.subheading)
+                        Text("Includes staged and unstaged edits.").font(DashboardType.caption).foregroundStyle(palette.muted)
+                    case .latest:
+                        Text("Latest commit vs. its first parent").font(DashboardType.subheading)
+                        Text("Latest commit affecting this path. Renamed paths appear as additions.").font(DashboardType.caption).foregroundStyle(palette.muted)
+                        if case .committed(let id,_) = gitChanges {Text("Commit "+id).font(DashboardType.caption.monospacedDigit()).foregroundStyle(palette.muted)}
+                    }
                 }
                 Spacer(minLength:4)
-                Button("Refresh") {resetChanges();changeRefresh+=1}.help("Reread working file and HEAD").disabled(gitChanges==nil)
-            }
-            Button(gitBasis == .working ? "Show latest committed change" : "Show working-file changes") {
-                gitBasis = gitBasis == .working ? .latestCommit : .working
-                automaticHistory=false;resetChanges();changeRefresh+=1
-            }
-            if changeEntry {
-                Text("Git comparison, not a snapshot from your last review.")
-                    .font(DashboardType.caption).foregroundStyle(palette.muted)
+                Button("Refresh"){resetChanges();changeRefresh+=1}.help("Reread the selected comparison").disabled(gitChanges==nil)
             }
             Group {
               if let gitChanges {
@@ -476,29 +554,29 @@ struct ProjectDocument: View {
                     }
                     }
                 } else {
-                    ContentUnavailableView("No changes to display",systemImage:"doc.text.magnifyingglass",description:Text(gitChanges.explanation))
+                    let title:String = [.clean,.noTextChanges,.reviewUnchanged,.emptyAddition].contains(gitChanges) ? "No text changes" : "Comparison unavailable"
+                    ContentUnavailableView(title,systemImage:"doc.text.magnifyingglass",description:Text(gitChanges.explanation))
                 }
-              } else {ProgressView("Reading Git changes…")}
+              } else {ProgressView("Reading comparison…")}
             }
             // All states occupy the same remainder of the preview. The next mode
             // or an empty diff must not collapse the stack to its intrinsic size.
             .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.center)
         }
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-        .task(id:changeRefresh) {
-            let file=file,root=project.root,basis=gitBasis
-            let checkHistory=automaticHistory
-            automaticHistory=false
-            let work=Task.detached(priority:.utility){LocalGitChanges.load(file,under:root,basis:basis)}
-            var result=await work.value
-            guard !Task.isCancelled else{return}
-            if checkHistory && basis == .working && result == .clean {
-                gitBasis = .latestCommit
-                result=await Task.detached(priority:.utility){LocalGitChanges.load(file,under:root,basis:.latestCommit)}.value
-                guard !Task.isCancelled else{return}
+        .task(id:comparisonInput) {
+            let request=comparisonInput,root=project.root,project=project,snapshots=reviewSnapshots
+            resetChanges()
+            let work=Task.detached(priority:.utility) {
+                switch request.basis {
+                case .review:return snapshots.compare(request.file,project:project,visit:request.visit)
+                case .working:return LocalGitChanges.load(request.file,under:root,basis:.working)
+                case .latest:return LocalGitChanges.load(request.file,under:root,basis:.latestCommit)
+                }
             }
-            diffOutline=result.lines.map(LocalGitChanges.Outline.init)
-            gitChanges=result
+            let result=await work.value
+            guard !Task.isCancelled,comparisonInput==request else{return}
+            diffOutline=result.lines.map(LocalGitChanges.Outline.init);gitChanges=result
         }
     }
     private func resetChanges(){gitChanges=nil;diffOutline=nil;selectedHunk=nil}
@@ -518,8 +596,8 @@ struct ProjectDocument: View {
 
             Button(showingChanges ? "Show document" : "Show changes") {
                 showingChanges.toggle()
-                if !showingChanges { hasOpenedDocument=true;automaticHistory=false;resetChanges();gitBasis = .working }
-            }.help("Compare this tracked text file with Git HEAD")
+                if !showingChanges {hasOpenedDocument=true;resetChanges()}
+            }.help("Compare with your last review or Git history")
             if showingChanges {changesPane}
             else if loading {ProgressView("Reading local file…").frame(maxWidth:.infinity,maxHeight:.infinity)}
             else if let lines {
@@ -1481,6 +1559,71 @@ private struct DashboardSmoothScrollHost:NSViewRepresentable {
     func updateNSView(_ nsView:DashboardSmoothScrollView,context:Context){nsView.enabled=enabled}
     static func dismantleNSView(_ nsView:DashboardSmoothScrollView,coordinator:()){nsView.detach()}
 }
+// Let the normal key-view loop work, but start a newly opened window with no
+// control selected. Clear AppKit's automatic initial first responder exactly once;
+// never repeat on refresh, tab switches, or subsequent window activations.
+private final class DashboardInitialFocusView:NSView {
+    private var cleared=false
+    private var observing=false
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard !cleared,let window else{return}
+        if window.isKeyWindow {clearInitialFocus()}
+        else if !observing {
+            observing=true
+            NotificationCenter.default.addObserver(self,selector:#selector(windowBecameKey(_:)),
+                                                  name:NSWindow.didBecomeKeyNotification,object:window)
+        }
+    }
+    @objc private func windowBecameKey(_ notification:Notification){clearInitialFocus()}
+    private func clearInitialFocus(){
+        guard !cleared else{return}
+        cleared=true
+        NotificationCenter.default.removeObserver(self,name:NSWindow.didBecomeKeyNotification,object:nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let window=self?.window,window.isKeyWindow else{return}
+            window.initialFirstResponder=nil
+            window.makeFirstResponder(nil)
+        }
+    }
+    deinit{NotificationCenter.default.removeObserver(self)}
+}
+private struct DashboardInitialFocusHost:NSViewRepresentable {
+    func makeNSView(context:Context)->DashboardInitialFocusView{DashboardInitialFocusView()}
+    func updateNSView(_ nsView:DashboardInitialFocusView,context:Context){}
+}
+// Observe only clicks inside this window while the search field is focused.
+// Forward the original click unchanged so buttons, tabs and previews still work.
+private final class DashboardSearchDismissView:NSView {
+    var enabled=false {didSet {updateMonitor()}}
+    var dismiss:(()->Void)?
+    private var monitor:Any?
+    override func viewDidMoveToWindow(){super.viewDidMoveToWindow();updateMonitor()}
+    private func updateMonitor(){
+        if !enabled || window==nil {
+            detach()
+        } else if monitor==nil {
+            monitor=NSEvent.addLocalMonitorForEvents(matching:.leftMouseDown){[weak self] event in
+                guard let self,self.enabled,let window=self.window,event.window===window,
+                      !self.bounds.contains(self.convert(event.locationInWindow,from:nil)) else{return event}
+                self.dismiss?()
+                window.makeFirstResponder(nil)
+                return event
+            }
+        }
+    }
+    func detach(){if let monitor{NSEvent.removeMonitor(monitor)};monitor=nil}
+    deinit{if let monitor{NSEvent.removeMonitor(monitor)}}
+}
+private struct DashboardSearchDismissHost:NSViewRepresentable {
+    let enabled:Bool
+    let dismiss:()->Void
+    func makeNSView(context:Context)->DashboardSearchDismissView{
+        let view=DashboardSearchDismissView();view.dismiss=dismiss;view.enabled=enabled;return view
+    }
+    func updateNSView(_ nsView:DashboardSearchDismissView,context:Context){nsView.dismiss=dismiss;nsView.enabled=enabled}
+    static func dismantleNSView(_ nsView:DashboardSearchDismissView,coordinator:()){nsView.detach()}
+}
 /// Help is an ordinary closeable tab, with no network, project scans, or previews.
 private struct DashboardHelpPage:View {
     let palette:PassivePalette
@@ -1615,10 +1758,10 @@ private struct DashboardHelpPage:View {
                 item("Review","An amber badge counts all builds not yet marked tested or changed since the last test. Filter the queue by project and inspect recent clips. Mark tested only after personally testing that exact build; Clear tested mark removes your mark.")
             }
             section(.search){
-                item("Search from Home","Find projects, filenames and recognised document text. Include history searches archived text as well. A document opened from search highlights its matching text.")
+                item("Search from Home","Click Search to find projects, filenames and recognised document text. Clicking outside Search dismisses focus without clearing your query. Include history searches archived text as well. A document opened from search highlights its matching text.")
                 item("Project documents","Click the status, goals, brief, history or other recognised document to read it without changing files. Use the star to pin and Reveal to find the actual file. The document Find field (Command–F) provides a match count and previous/next navigation.")
-                item("Git changes","Show changes compares a tracked UTF-8 file with HEAD, including staged and unstaged edits; it never stages or modifies a file. Show latest committed change compares the last commit affecting that path with its first parent. A renamed path appears as an addition. Show document returns to reading; Refresh re-reads the diff.")
-                item("Changes since last review","A project's change badge lists new and updated recognised files since your last acknowledgement. Opening an updated document here starts in the Git comparison when available. Mark all as seen clears that project's indicator; it does not mark a build tested. HISTORY edits are excluded.")
+                item("Git changes","Show changes offers separate review and Git comparisons. Git: Working vs HEAD includes staged and unstaged edits; it never stages or modifies a file. Git: Latest commit compares the last commit affecting that path with its first parent. A renamed path appears as an addition. Show document returns to reading; Refresh re-reads the diff.")
+                item("Changes since last review","A project's change badge lists new and updated recognised files since your last acknowledgement. Opening an updated document here compares the current text with its last saved review, even without Git. Mark all as seen captures eligible documents and clears that project’s indicator; it does not mark a build tested. HISTORY edits, binary files and oversized text are excluded. Older reviews without a saved snapshot cannot be reconstructed.")
             }
             section(.builds){
                 item("Builds and deliverables","Inspect discovered apps and packages, version/build numbers, modification date and logical size. Open launches the default app; Reveal selects it in Finder. Rebuilt packages may need retesting. The test mark tracks local metadata, not full content integrity.")
@@ -1627,7 +1770,7 @@ private struct DashboardHelpPage:View {
             }
             section(.appearance){
                 item("Appearance","Use the top-right menu or Settings for Auto (system), Dark or Light. The centred date/time follows your Mac. Tooltips and accessibility labels explain controls.")
-                item("Local data only","The app never calls an AI model, sends agent reports, reads conversations or writes project files. It reads project files and local metadata; favourites, test marks, review snapshots, custom icons, discovery settings and tab state are saved in macOS app preferences. Search and image caches are bounded and recreated as needed.")
+                item("Local data only","The app never calls an AI model, sends agent reports, reads conversations or writes project files. It reads project files and local metadata; favourites, test marks, review metadata, custom icons, discovery settings and tab state are saved in macOS app preferences. Small reviewed text snapshots are private local Application Support files (512 KiB per document, 32 MiB / 512 entries total). Clear them in Settings → General without changing project files or review marks. Search and image caches are bounded and recreated as needed.")
             }
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
@@ -1807,8 +1950,9 @@ struct PassiveHome: View {
             .overlay(alignment:.leading) {
                 railOverlay
             }
-        }.frame(minWidth:railPinned ? 624:468,minHeight:420).font(DashboardType.body).defaultFocus($searchFocused,true)
+        }.frame(minWidth:railPinned ? 624:468,minHeight:420).font(DashboardType.body)
         .background(DashboardSmoothScrollHost(enabled:store.smoothWheelEnabled).frame(width:1,height:1).allowsHitTesting(false))
+        .background(DashboardInitialFocusHost().frame(width:0,height:0).allowsHitTesting(false))
         .task(id:input) {
             let request=input
             if !searching {hits=[];lastQuery="";return}
@@ -1820,7 +1964,6 @@ struct PassiveHome: View {
         .onAppear{
             if autoRefresh {
                 store.start()
-                if selected==nil {searchFocused=true}
             }
         }.onDisappear{recordSession(immediate:true);if autoRefresh{store.stop()}}
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)){_ in recordSession(immediate:true)}
@@ -1846,7 +1989,7 @@ struct PassiveHome: View {
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
                         MaximisablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette,maximised:previewMaximised){
-                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry,maximised:previewMaximised,toggleMaximise:togglePreviewMaximised)
+                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry,reviewVisit:store.reviewVisit(project),reviewSnapshots:store.reviewSnapshots,maximised:previewMaximised,toggleMaximise:togglePreviewMaximised)
                         }
                     }
                 }
@@ -1969,6 +2112,7 @@ struct PassiveHome: View {
                         .focused($searchFocused).focusEffectDisabled()
                         .padding(.horizontal,7).frame(height:27)
                         .background(Color(nsColor:.textBackgroundColor),in:RoundedRectangle(cornerRadius:7))
+                        .background(DashboardSearchDismissHost(enabled:searchFocused,dismiss:{searchFocused=false}).allowsHitTesting(false))
                         .overlay(RoundedRectangle(cornerRadius:7)
                             .strokeBorder(searchFocused ? Color.accentColor:Color(nsColor:.separatorColor),lineWidth:searchFocused ? 2:1)
                             .allowsHitTesting(false))
@@ -2328,9 +2472,10 @@ struct PassiveHome: View {
                     Text("\(added) new · \(updated) updated").font(DashboardType.caption).foregroundStyle(palette.muted)
                 }
                 Spacer(minLength:4)
-                Button("Mark all as seen"){
+                Button(store.reviewingProjects.contains(p.id) ? "Saving review…" : "Mark all as seen"){
                     store.markChangesSeen(p);changesExpanded=false
-                }.controlSize(.small).help("Clear this project's new and updated file badges")
+                }.controlSize(.small).disabled(store.snapshotBootstrapping || store.clearingSnapshots || store.reviewingProjects.contains(p.id))
+                    .help("Save a bounded local text baseline and clear this project’s new and updated file badges")
             }
             if changes.isEmpty {
                 Text("No recognised files yet.").font(DashboardType.caption).foregroundStyle(palette.muted)
@@ -2338,7 +2483,7 @@ struct PassiveHome: View {
             LazyVStack(alignment:.leading,spacing:6){
                 ForEach(displayed){change in
                     let entry=change.entry
-                    Button{openEntry(entry,changeEntry:change.opensGitChanges)}label:{
+                    Button{openEntry(entry,changeEntry:change.opensReviewChanges)}label:{
                         HStack(alignment:.center,spacing:9){
                             Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:20)
                             VStack(alignment:.leading,spacing:2){
@@ -2353,7 +2498,7 @@ struct PassiveHome: View {
                             Image(systemName:"chevron.right").font(.caption).foregroundStyle(palette.muted)
                         }.padding(.vertical,4).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel(change.kind.rawValue+" "+entry.file.name)
-                        .help(change.opensGitChanges ? "Open this document’s Git changes" : "Open file")
+                        .help(change.opensReviewChanges ? "Open this document’s changes since last review" : "Open file")
                 }
             }
             if changes.count>3 {
@@ -2509,6 +2654,7 @@ struct BuildCard:View {
 /// main Dashboard window so toolbar controls and settings never diverge.
 private struct DashboardSettings:View {
     @ObservedObject var store:PassiveStore
+    @PassiveState private var confirmClearSnapshots=false
     private func explanation(_ text:String)->some View {
         Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
     }
@@ -2522,6 +2668,15 @@ private struct DashboardSettings:View {
                 Section("Scrolling") {
                     Toggle("Smooth mouse-wheel scrolling",isOn:Binding(get:{store.smoothWheelEnabled},set:{store.setSmoothWheelEnabled($0)}))
                     explanation("Animate physical wheel notches in the page. Trackpad scrolling remains native, and Reduce Motion is respected.")
+                }
+                Section("Document review snapshots") {
+                    explanation("One small text revision per recognised document; at most 32 MiB locally. No media, builds or archived HISTORY copies.")
+                    Button(store.clearingSnapshots ? "Clearing…" : "Clear saved text snapshots…"){confirmClearSnapshots=true}
+                        .disabled(store.snapshotsBusy)
+                        .confirmationDialog("Clear saved review text?",isPresented:$confirmClearSnapshots,titleVisibility:.visible){
+                            Button("Clear snapshots",role:.destructive){store.clearReviewSnapshots()}
+                            Button("Cancel",role:.cancel){}
+                        } message:{Text("Existing review marks stay unchanged, but previous text comparisons are unavailable until new snapshots are established. Project files are not modified.")}
                 }
             }.formStyle(.grouped)
                 .tabItem {Label("General",systemImage:"gearshape")}
@@ -2579,7 +2734,21 @@ private struct DashboardSettings:View {
 }
 
 @main struct PassiveDashboard:App {
+    #if DASHBOARD_TEST_BUILD
+    private static var fixture:URL? {
+        let args=CommandLine.arguments
+        if let i=args.firstIndex(of:"--rail-fixture"),args.count>i+1 {
+            return URL(fileURLWithPath:args[i+1],isDirectory:true)
+        }
+        if let path=Bundle.main.infoDictionary?["DashboardTestFixture"] as? String {
+            return URL(fileURLWithPath:path,isDirectory:true)
+        }
+        return nil
+    }
+    @StateObject private var store=PassiveStore(root:Self.fixture ?? ProjectScanner.defaultRoot,fixtureOnly:Self.fixture != nil)
+    #else
     @StateObject private var store=PassiveStore()
+    #endif
     init(){
         if let flag=CommandLine.arguments.firstIndex(of:"--render-preview"),CommandLine.arguments.count>flag+1 {
             do {try renderPassivePreviews(to:URL(fileURLWithPath:CommandLine.arguments[flag+1],isDirectory:true));exit(0)}
@@ -2599,7 +2768,13 @@ private struct DashboardSettings:View {
     }
     var body:some Scene {
         WindowGroup{
+            #if DASHBOARD_TEST_BUILD
+            PassiveHome(store:store,autoRefresh:Self.fixture==nil,persistSession:true)
+                .environment(\.colorScheme,store.resolvedScheme)
+                .task {if Self.fixture != nil {store.loadRailFixture()}}
+            #else
             PassiveHome(store:store).environment(\.colorScheme,store.resolvedScheme)
+            #endif
         }.defaultSize(width:900,height:720)
         Settings {
             DashboardSettings(store:store).environment(\.colorScheme,store.resolvedScheme)
