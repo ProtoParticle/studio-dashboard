@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.2 — individual file review
+
+- Choose **Mark as seen** from a change row or a document, media or build preview to acknowledge one file. Other changes stay pending.
+- Only the displayed revision is acknowledged. A later edit appears again, and other documents keep their own comparison baselines and review dates.
+- **Mark all as seen** remains available. Build testing is still a separate action, and existing review preferences remain compatible.
+
 ## 0.20.1 — review-to-review comparisons and search focus
 
 - Compare updated documents against their last reviewed text, including untracked files and cumulative edits across commits. Separate explicit Git comparison modes.

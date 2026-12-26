@@ -29,7 +29,7 @@ Search begins unfocused on launch. Clicking away dismisses its focus outline wit
 
 [Project overview with documents, builds and media](docs/screenshots/04-project.png) · [Document Find with match navigation](docs/screenshots/05-document-find.png)
 
-![Expanded project changes panel showing new and updated files, with Mark all as seen](docs/screenshots/06-changes.png)
+![Expanded project changes panel showing new and updated files, with Mark as seen and Mark all as seen](docs/screenshots/06-changes.png)
 
 ![Review comparison of a fictional document with colour-coded additions, removals and change navigation](docs/screenshots/07-git-diff.png)
 
@@ -53,7 +53,7 @@ sh install.sh
 
 The installer builds a native app, runs self-tests, verifies the bundle and installs it to `~/Applications`, without overwriting an existing version. Apple Command Line Tools or a compatible Xcode must already be installed.
 
-The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.20.1) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
+The [optional universal preview ZIP](https://github.com/ProtoParticle/studio-dashboard/releases/tag/v0.20.2) is ad-hoc signed, not notarised. If macOS blocks it, use the verified local-build route. No security settings should be changed.
 
 Read the complete **[installation and troubleshooting guide](INSTALL.md)** for requirements, ZIP verification, first launch, upgrading and uninstalling.
 
@@ -101,7 +101,7 @@ The latest refresh time is displayed at the bottom of the window. No agent needs
 
 ### Review new and updated files
 
-The green changes badge counts recognised documents (except HISTORY.md), builds and media that are new or have changed since your last acknowledgement. Click the badge to open the project with its change list expanded, or open the project normally to see up to three recent changes and expand the rest. Open files directly in their existing previews. The badge stays until you choose **Mark all as seen**, even across app launches. It disappears when there are no pending changes. Existing projects are initially baselined on first use; new projects are labelled separately.
+The green changes badge counts recognised documents (except HISTORY.md), builds and media that are new or have changed since your last acknowledgement. Click the badge to open the project with its change list expanded, or open the project normally to see up to three recent changes and expand the rest. Open files directly in their existing previews. Choose **Mark as seen** in a change row or a document, media or build preview to acknowledge just the displayed revision. Other files stay pending, even across launches. Later edits appear again. **Mark all as seen** still acknowledges the whole project. Neither action marks a build as tested. Existing projects are initially baselined on first use; new projects are labelled separately.
 
 The list uses local timestamps, file sizes and build metadata for the badge. Marking changes as seen saves bounded local text baselines for eligible current documents and is separate from marking a build tested.
 
@@ -109,7 +109,7 @@ The list uses local timestamps, file sizes and build metadata for the badge. Mar
 
 Open an updated document from the changes list to see **Since last review**, a literal comparison with the last saved text baseline. It includes cumulative edits, even outside Git or across multiple commits. Choose **Git: Working vs HEAD** or **Git: Latest commit** for independent local Git comparisons. Use **Show document** to return to the reader. Added lines are green, removed lines red; counts and previous/next change navigation help with long comparisons.
 
-**Mark all as seen** saves one UTF-8 baseline per eligible recognised current document (up to 512 KiB each), capped at 32 MiB and 512 entries overall; the oldest snapshots are evicted first. Existing reviewed documents are baselined on upgrade only if their metadata still match. Older changes without a saved baseline cannot be reconstructed: the viewer explains this and the next acknowledgement establishes a baseline. HISTORY, builds, media, invalid and oversized text are excluded. Settings → General lets you clear saved text snapshots without changing review marks or project files.
+**Mark as seen** updates only the selected document’s eligible text baseline and review date. **Mark all as seen** saves one UTF-8 baseline per eligible recognised current document (up to 512 KiB each), capped at 32 MiB and 512 entries overall; the oldest snapshots are evicted first. Existing reviewed documents are baselined on upgrade only if their metadata still match. Older changes without a saved baseline cannot be reconstructed: the viewer explains this and the next acknowledgement establishes a baseline. HISTORY, builds, media, invalid and oversized text are excluded. Settings → General lets you clear saved text snapshots without changing review marks or project files.
 
 Git modes require the optional system Git executable and relevant local history. A comparison that is unavailable is distinct from unchanged text. New documents open normally. No staging, commits, external diff drivers, hooks, network access or AI calls.
 
@@ -137,6 +137,6 @@ See [PRIVACY.md](PRIVACY.md). No project data is uploaded. Local app preferences
 
 ## Verification
 
-Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, new/updated change lists, preview sizing, persisted tab state and scroll-position storage, settings compatibility, cumulative reviewed-text comparisons and snapshot bounds, category icon fallback, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
+Run the app executable with `--self-test` for isolated fixture checks of project discovery, registry fallback, preference compatibility, search, gallery navigation, review markers, individual acknowledgements, new/updated change lists, preview sizing, persisted tab state and scroll-position storage, settings compatibility, cumulative reviewed-text comparisons and snapshot bounds, category icon fallback, identical ordered RAM/disk/streaming search results, index threshold transitions and simulated pressure. The `--inspect` command prints an intentionally local summary of discoverable projects; do not share its output if your project names are private.
 
 Licensed under the [MIT License](LICENSE). See [Changelog](CHANGELOG.md), [Contributing](CONTRIBUTING.md), and [Security](SECURITY.md). Older macOS and Intel runtime testing is still pending. Studio Dashboard is an independent project, not an official OpenAI product.

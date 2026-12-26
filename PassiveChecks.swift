@@ -34,6 +34,34 @@ enum PassiveChecks {
         try check(migration.capture(p2,visit:v1)==1,"migration seeds only unchanged files")
         try check(migration.compare(p2.status!,project:p2,visit:v1 ) == .noReviewSnapshot,"no invented historical bytes")
         try check(migration.compare(p2.documents.first{$0.name=="README.md"}!,project:p2,visit:v1 ) == .reviewUnchanged,"unchanged document seeded during migration")
+        // A single-file review keeps the unrelated document’s own baseline and timestamp.
+        try put("readme changed\n",to:readme,stamp:1350)
+        let both=scan()
+        var prefs=DashboardPreferences()
+        prefs.visits=[p1.id:v1]
+        let date=Date(timeIntervalSince1970:1400)
+        let other=both.documents.first{$0.name=="README.md"}!
+        try check(prefs.changeList(in:both).count==2,"two independently pending documents")
+        try check(prefs.view(both.status!,in:both,at:date),"single review accepted")
+        let one=prefs.visits![both.id]!
+        try check(prefs.changeList(in:both).map{$0.entry.file.id}==[other.id],"only selected file acknowledged")
+        try check(one.reviewedAt(both.status!,in:both)==date && one.reviewedAt(other,in:both)==v1.date,"per-file reviewed date preserved")
+        try check(reopened.capture(both,visit:one,only:both.status!.id)==1,"single snapshot capture")
+        try check(reopened.compare(both.status!,project:both,visit:one) == .reviewUnchanged,"selected file gets new text baseline")
+        try check(reopened.compare(other,project:both,visit:one).lines?.contains("+readme changed")==true,"other file still compares against old text")
+        let roundtrip=try JSONDecoder().decode(DashboardPreferences.self,from:JSONEncoder().encode(prefs))
+        try check(roundtrip==prefs && roundtrip.changeList(in:both).count==1,"individual acknowledgements survive preference encoding")
+        try check(!prefs.view(both.status!,in:both) && !prefs.view(both.documents.first{$0.name=="HISTORY.md"}!,in:both),"already seen and HISTORY excluded")
+        var fresh=DashboardPreferences()
+        try check(fresh.view(both.status!,in:both,at:date) && fresh.changeList(in:both).count==1,"new project supports single review without clearing others")
+        try put("common\nnewer revision\n",to:status,stamp:1450)
+        let newer=scan()
+        try check(prefs.needsReview(newer.status!,in:newer),"a later edit is pending again")
+        try check(reopened.capture(newer,visit:one,only:newer.status!.id)==1,"stale acknowledgement does not advance to newer bytes")
+        try check(reopened.compare(newer.status!,project:newer,visit:one).lines?.contains("+newer revision")==true,"later text compares against the actual review")
+        // Restore the original fixture for the remaining all-file cases.
+        try put("common\nfinal edit\nextra\n",to:status,stamp:1300)
+        try put("readme\n",to:readme,stamp:1000)
         try check(reopened.capture(p2,visit:v2)==2 && reopened.compare(p2.status!,project:p2,visit:v2 ) == .reviewUnchanged,"new review advances baseline")
         try check(reopened.compare(p2.status!,project:p2,visit:v1 ) == .noReviewSnapshot,"stale metadata never compares to a different snapshot")
         try put("common\nfinal edit\nextra\n",to:status,stamp:1500)
@@ -301,6 +329,13 @@ enum PassiveChecks {
         try check(reloaded.changes(in:more)==2,"badge counts added media and rebuilt app")
         let changes=reloaded.changeList(in:more)
         try check(changes.count==reloaded.changes(in:more),"change list matches badge count")
+        var individual=reloaded
+        try check(individual.view(revised,in:more),"individual build acknowledgement")
+        try check(individual.changeList(in:more).map{$0.entry.file.name}==["extra.png"],"only build removed from unread list")
+        try check(individual.state(revised) == .changed && individual.reviewQueue(RecentFile.entries([more])).count==1,"individual seen does not mark build tested")
+        let newMedia=more.media.first{$0.name=="extra.png"}!
+        try check(individual.view(newMedia,in:more) && individual.changes(in:more)==0,"individual media acknowledgement")
+        try check(individual.reviewSnapshotSchema==reloaded.reviewSnapshotSchema,"metadata review doesn't change migration marker in model")
         try check(changes.first(where:{$0.entry.file.name=="extra.png"})?.kind == .new,"new media identified by path")
         try check(changes.first(where:{$0.entry.file.name=="Main.app"})?.kind == .updated,"same-version rebuild identified as updated")
         try check(zip(changes,changes.dropFirst()).allSatisfy{$0.entry.file.modified >= $1.entry.file.modified},"changed files newest first")

@@ -180,6 +180,14 @@ struct BuildReview: Codable, Equatable, Sendable {
 struct ProjectVisit: Codable, Equatable, Sendable {
     let date:Date
     let files:[String:String]
+    // Optional, so older preferences still decode. Project-wide reviews use date;
+    // individual reviews preserve the timestamps of all other acknowledged files.
+    var fileDates:[String:Date]? = nil
+    func reviewedAt(_ file:LocalFile,in project:LocalProject)->Date? {
+        let relative=Self.key(file,in:project)
+        guard files[relative] != nil else{return nil}
+        return fileDates?[relative] ?? date
+    }
     static func fingerprint(_ file:LocalFile)->String {
         "\(file.modified.timeIntervalSinceReferenceDate)|\(file.bytes)|"+(file.build?.stamp ?? "")
     }
@@ -232,6 +240,24 @@ struct DashboardPreferences: Codable, Equatable {
     mutating func view(_ project:LocalProject,at date:Date=Date()) {
         if visits==nil {visits=[:]}
         visits?[project.id]=ProjectVisit(date:date,files:ProjectVisit.current(project))
+    }
+    func canReview(_ file:LocalFile,in project:LocalProject)->Bool {
+        // Membership is restricted to the scanner's recognised review entries.
+        (project.documents.filter{$0.name.uppercased() != "HISTORY.MD"}+project.builds+project.media).contains{$0.id==file.id}
+    }
+    func needsReview(_ file:LocalFile,in project:LocalProject)->Bool {
+        guard canReview(file,in:project) else{return false}
+        return visits?[project.id]?.files[ProjectVisit.key(file,in:project)] != ProjectVisit.fingerprint(file)
+    }
+    @discardableResult mutating func view(_ file:LocalFile,in project:LocalProject,at date:Date=Date())->Bool {
+        guard needsReview(file,in:project) else{return false}
+        if visits==nil {visits=[:]}
+        let previous=visits?[project.id], key=ProjectVisit.key(file,in:project)
+        var files=previous?.files ?? [:], dates=previous?.fileDates ?? [:]
+        // Acknowledge the exact displayed revision, never a later disk revision.
+        files[key]=ProjectVisit.fingerprint(file);dates[key]=date
+        visits?[project.id]=ProjectVisit(date:previous?.date ?? date,files:files,fileDates:dates)
+        return true
     }
     func changes(in project:LocalProject)->Int? {visits?[project.id]?.changes(in:project)}
     /// The same saved fingerprints that drive the card badge; no additional disk reads.

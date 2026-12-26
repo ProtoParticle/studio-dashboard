@@ -22,7 +22,7 @@ enum LocalGitChanges {
             case .failed: "The local comparison could not be generated."
             case .noHistory: "No commit affecting this path was found in available history."
             case .noTextChanges: "The latest commit affecting this path has no text edits."
-            case .noReviewSnapshot: "No previous text snapshot is available. The file may have changed before snapshots were enabled, been too large, or been evicted. Mark all as seen to establish the next review baseline, or choose a Git comparison if tracked."
+            case .noReviewSnapshot: "No previous text snapshot is available. The file may have changed before snapshots were enabled, been too large, or been evicted. Mark as seen to establish this file’s next review baseline, or choose a Git comparison if tracked."
             case .reviewUnchanged: "The reviewed and current text are identical. The file metadata may have changed."
             case .reviewUnavailable: "The current document could not be read safely for this review comparison. Try Refresh or Show document."
             case .parentUnavailable: "The previous revision is not available locally."
@@ -304,18 +304,20 @@ final class ReviewSnapshotStore:@unchecked Sendable {
     }
     /// Preserve exact prior review metadata. During the one-time migration, only
     /// unchanged files can be seeded; never backdate a newly modified file.
-    @discardableResult func capture(_ project:LocalProject,visit:ProjectVisit)->Int {
+    @discardableResult func capture(_ project:LocalProject,visit:ProjectVisit,only fileID:String?=nil)->Int {
         lock.lock();defer{lock.unlock()}
         var saved=0
         for file in project.documents {
-            guard let relative=Self.relative(file,project:project),let expected=visit.files[ProjectVisit.key(file,in:project)] else{continue}
+            guard fileID==nil || file.id==fileID,
+                  let relative=Self.relative(file,project:project),let expected=visit.files[ProjectVisit.key(file,in:project)],
+                  let reviewed=visit.reviewedAt(file,in:project) else{continue}
             let url=location(relative,project:project)
             if let old=readRecord(url) {
                 if old.fingerprint==expected {saved+=1;continue}
-                if old.reviewed>visit.date {continue}
+                if old.reviewed>reviewed {continue}
             }
             guard let bytes=readCurrent(file,project:project,expected:expected) else{continue}
-            if write(Record(fingerprint:expected,reviewed:visit.date,data:bytes),to:url){saved+=1}
+            if write(Record(fingerprint:expected,reviewed:reviewed,data:bytes),to:url){saved+=1}
         }
         return saved
     }

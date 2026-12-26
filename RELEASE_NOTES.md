@@ -1,8 +1,8 @@
-# Version 0.20.1 — review-to-review comparisons
+# Version 0.20.2 — individual file review
 
-- **Since last review:** see cumulative added and removed text in updated documents, including files outside Git. Git working and latest-commit comparisons remain available as separate choices.
-- **Private bounded snapshots:** Mark all as seen establishes text baselines (512 KiB per document, 32 MiB/512 entries overall). Older changes without baselines are clearly marked unavailable. Clear snapshots from Settings → General without modifying projects or removing review marks.
-- **Search focus:** no field is selected on launch; clicking away removes the search outline without clearing your query.
+- Choose **Mark as seen** from a change row or a document, media or build preview to acknowledge one file. Other changes stay pending.
+- Only the displayed revision is acknowledged. A later edit appears again, and other documents keep their own comparison baselines and review dates.
+- **Mark all as seen** remains available. Build testing is still a separate action, and existing review preferences remain compatible.
 
 All previous navigation, discovery, search, previews, Help and review features remain. No model calls, accounts, agent reporting or project writes.
 

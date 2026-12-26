@@ -126,6 +126,7 @@ extension View {
     let reviewSnapshots=ReviewSnapshotStore()
     @Published private(set) var snapshotBootstrapping=false
     @Published private(set) var reviewingProjects=Set<String>()
+    @Published private(set) var reviewingFiles=[String:String]()
     @Published private(set) var clearingSnapshots=false
     var snapshotsBusy:Bool {snapshotBootstrapping || !reviewingProjects.isEmpty || clearingSnapshots}
     func reviewVisit(_ project:LocalProject)->ProjectVisit? {preferences.visits?[project.id]}
@@ -165,6 +166,23 @@ extension View {
             _ = await Task.detached(priority:.utility){snapshots.capture(project,visit:visit)}.value
             preferences.view(project,at:visit.date);preferences.reviewSnapshotSchema=1;preferences.save()
             reviewingProjects.remove(project.id)
+        }
+    }
+    func canReview(_ file:LocalFile,in project:LocalProject)->Bool {preferences.canReview(file,in:project)}
+    func needsReview(_ file:LocalFile,in project:LocalProject)->Bool {preferences.needsReview(file,in:project)}
+    func markFileSeen(_ file:LocalFile,in project:LocalProject) {
+        guard !snapshotBootstrapping,!clearingSnapshots,!reviewingProjects.contains(project.id) else{return}
+        let date=Date()
+        var candidate=preferences
+        guard candidate.view(file,in:project,at:date),let visit=candidate.visits?[project.id] else{return}
+        let snapshots=reviewSnapshots
+        reviewingProjects.insert(project.id);reviewingFiles[project.id]=file.id
+        Task {
+            // Only this file's eligible text snapshot is touched. Metadata is the
+            // exact viewed revision, so a concurrent edit becomes pending again.
+            _ = await Task.detached(priority:.utility){snapshots.capture(project,visit:visit,only:file.id)}.value
+            preferences.view(file,in:project,at:date);preferences.reviewSnapshotSchema=1;preferences.save()
+            reviewingFiles.removeValue(forKey:project.id);reviewingProjects.remove(project.id)
         }
     }
     func clearReviewSnapshots() {
@@ -408,14 +426,18 @@ struct ProjectDocument: View {
     @PassiveState private var comparisonBasis=ComparisonBasis.review
     let reviewVisit:ProjectVisit?
     let reviewSnapshots:ReviewSnapshotStore
+    let markSeen:(()->Void)?
+    let seen:Bool
+    let savingReview:Bool
+    let reviewDisabled:Bool
     private struct ComparisonInput:Equatable {let basis:ComparisonBasis;let refresh:Int;let file:LocalFile;let visit:ProjectVisit?}
     private var comparisonInput:ComparisonInput {ComparisonInput(basis:comparisonBasis,refresh:changeRefresh,file:file,visit:reviewVisit)}
     private struct DocumentLoad:Equatable {let file:LocalFile;let needed:Bool}
     private struct FindInput:Equatable {let query:String;let revision:Int}
     private var findInput:FindInput {FindInput(query:findQuery,revision:documentRevision)}
-    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false,reviewVisit:ProjectVisit?=nil,reviewSnapshots:ReviewSnapshotStore=ReviewSnapshotStore(),maximised:Bool=false,toggleMaximise:@escaping ()->Void={}){
+    init(file:LocalFile,project:LocalProject,palette:PassivePalette,done:@escaping ()->Void,openProject:(()->Void)?=nil,query:String="",changeEntry:Bool=false,reviewVisit:ProjectVisit?=nil,reviewSnapshots:ReviewSnapshotStore=ReviewSnapshotStore(),markSeen:(()->Void)?=nil,seen:Bool=false,savingReview:Bool=false,reviewDisabled:Bool=false,maximised:Bool=false,toggleMaximise:@escaping ()->Void={}){
         self.file=file;self.project=project;self.palette=palette;self.done=done;self.openProject=openProject
-        self.changeEntry=changeEntry;self.reviewVisit=reviewVisit;self.reviewSnapshots=reviewSnapshots;self.maximised=maximised;self.toggleMaximise=toggleMaximise
+        self.changeEntry=changeEntry;self.reviewVisit=reviewVisit;self.reviewSnapshots=reviewSnapshots;self.markSeen=markSeen;self.seen=seen;self.savingReview=savingReview;self.reviewDisabled=reviewDisabled;self.maximised=maximised;self.toggleMaximise=toggleMaximise
         _showingChanges=PassiveState(wrappedValue:changeEntry)
         _hasOpenedDocument=PassiveState(wrappedValue:!changeEntry)
         _findQuery=PassiveState(wrappedValue:query)
@@ -480,7 +502,7 @@ struct ProjectDocument: View {
                     switch comparisonBasis {
                     case .review:
                         Text("Current document vs. last review").font(DashboardType.subheading)
-                        if let reviewVisit {Text("Reviewed "+reviewVisit.date.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)}
+                        if let reviewed=reviewVisit?.reviewedAt(file,in:project) {Text("Reviewed "+reviewed.formatted(date:.abbreviated,time:.shortened)).font(DashboardType.caption).foregroundStyle(palette.muted)}
                         else {Text("No previous review recorded.").font(DashboardType.caption).foregroundStyle(palette.muted)}
                     case .working:
                         Text("Working file vs. HEAD").font(DashboardType.subheading)
@@ -594,10 +616,16 @@ struct ProjectDocument: View {
             }
             Divider()
 
-            Button(showingChanges ? "Show document" : "Show changes") {
-                showingChanges.toggle()
-                if !showingChanges {hasOpenedDocument=true;resetChanges()}
-            }.help("Compare with your last review or Git history")
+            HStack(spacing:8) {
+                Button(showingChanges ? "Show document" : "Show changes") {
+                    showingChanges.toggle()
+                    if !showingChanges {hasOpenedDocument=true;resetChanges()}
+                }.help("Compare with your last review or Git history")
+                Spacer(minLength:4)
+                if let markSeen {
+                    FileSeenButton(fileName:file.name,seen:seen,saving:savingReview,disabled:reviewDisabled,palette:palette,action:markSeen)
+                }
+            }
             if showingChanges {changesPane}
             else if loading {ProgressView("Reading local file…").frame(maxWidth:.infinity,maxHeight:.infinity)}
             else if let lines {
@@ -815,6 +843,28 @@ struct GalleryKeys: NSViewRepresentable {
         }
         func stop(){if let monitor {NSEvent.removeMonitor(monitor);self.monitor=nil}}
         deinit {if let monitor {NSEvent.removeMonitor(monitor)}}
+    }
+}
+
+/// Explicit acknowledgement; never implicitly marks a build tested.
+private struct FileSeenButton:View {
+    let fileName:String
+    let seen:Bool
+    let saving:Bool
+    let disabled:Bool
+    let palette:PassivePalette
+    let action:()->Void
+    var body:some View {
+        if seen {
+            Label("Seen",systemImage:"checkmark.circle.fill")
+                .font(DashboardType.caption.weight(.semibold)).foregroundStyle(palette.green)
+                .accessibilityLabel(fileName+" marked as seen")
+        } else {
+            Button(saving ? "Saving…" : "Mark as seen",action:action)
+                .controlSize(.small).disabled(disabled || saving)
+                .accessibilityLabel((saving ? "Saving review of ": "Mark as seen: ")+fileName)
+                .help("Acknowledge only this file; leave other changes and build test marks untouched")
+        }
     }
 }
 
@@ -1761,7 +1811,7 @@ private struct DashboardHelpPage:View {
                 item("Search from Home","Click Search to find projects, filenames and recognised document text. Clicking outside Search dismisses focus without clearing your query. Include history searches archived text as well. A document opened from search highlights its matching text.")
                 item("Project documents","Click the status, goals, brief, history or other recognised document to read it without changing files. Use the star to pin and Reveal to find the actual file. The document Find field (Command–F) provides a match count and previous/next navigation.")
                 item("Git changes","Show changes offers separate review and Git comparisons. Git: Working vs HEAD includes staged and unstaged edits; it never stages or modifies a file. Git: Latest commit compares the last commit affecting that path with its first parent. A renamed path appears as an addition. Show document returns to reading; Refresh re-reads the diff.")
-                item("Changes since last review","A project's change badge lists new and updated recognised files since your last acknowledgement. Opening an updated document here compares the current text with its last saved review, even without Git. Mark all as seen captures eligible documents and clears that project’s indicator; it does not mark a build tested. HISTORY edits, binary files and oversized text are excluded. Older reviews without a saved snapshot cannot be reconstructed.")
+                item("Changes since last review","A project's change badge lists new and updated recognised files since your last acknowledgement. Opening an updated document here compares the current text with its last saved review, even without Git. Mark as seen acknowledges just one file, from its preview or change row, and refreshes only its eligible text baseline. Mark all as seen clears the whole project’s indicator. Neither action marks a build tested. HISTORY edits, binary files and oversized text are excluded. Older reviews without a saved snapshot cannot be reconstructed.")
             }
             section(.builds){
                 item("Builds and deliverables","Inspect discovered apps and packages, version/build numbers, modification date and logical size. Open launches the default app; Reveal selects it in Finder. Rebuilt packages may need retesting. The test mark tracks local metadata, not full content integrity.")
@@ -1989,7 +2039,10 @@ struct PassiveHome: View {
                     ZStack {
                         Color.black.opacity(0.48).onTapGesture {closePreview()}
                         MaximisablePreview(container:geometry.size,initial:CGSize(width:850,height:850),minimum:CGSize(width:360,height:300),palette:palette,maximised:previewMaximised){
-                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry,reviewVisit:store.reviewVisit(project),reviewSnapshots:store.reviewSnapshots,maximised:previewMaximised,toggleMaximise:togglePreviewMaximised)
+                            ProjectDocument(file:file,project:project,palette:palette,done:{closePreview()},openProject:openPreviewProject,query:previewQuery,changeEntry:previewChangeEntry,reviewVisit:store.reviewVisit(project),reviewSnapshots:store.reviewSnapshots,
+                                            markSeen:store.canReview(file,in:project) ? {store.markFileSeen(file,in:project)}:nil,
+                                            seen:!store.needsReview(file,in:project),savingReview:store.reviewingFiles[project.id]==file.id,
+                                            reviewDisabled:store.snapshotBootstrapping || store.clearingSnapshots || store.reviewingProjects.contains(project.id),maximised:previewMaximised,toggleMaximise:togglePreviewMaximised)
                         }
                     }
                 }
@@ -2005,6 +2058,9 @@ struct PassiveHome: View {
                                     if let openPreviewProject {Button("Open project",action:openPreviewProject)}
                                 }
                                 Divider()
+                                if store.canReview(requested,in:project) {
+                                    HStack{Spacer();fileSeenButton(requested,in:project)}
+                                }
                                 ScrollView{
                                     VStack(alignment:.leading,spacing:12){
                                         if let file=project.builds.first(where:{$0.id==requested.id}) {
@@ -2034,6 +2090,9 @@ struct PassiveHome: View {
                                 if let openPreviewProject {Button("Open project",action:openPreviewProject).controlSize(.small)}
                                 Button("Open"){if ProjectScanner.safe(session.current.url,under:project.root){NSWorkspace.shared.open(session.current.url)}}.help("Open in default app")
                                 Button("Reveal"){NSWorkspace.shared.activateFileViewerSelecting([session.current.url])}
+                            }
+                            if store.canReview(session.current,in:project) {
+                                HStack{Spacer();fileSeenButton(session.current,in:project)}
                             }
                             HStack(spacing:6) {
                                 Button{advanceGallery(-1)}label:{
@@ -2457,6 +2516,12 @@ struct PassiveHome: View {
             }
         }
     }
+    private func fileSeenButton(_ file:LocalFile,in project:LocalProject)->some View {
+        FileSeenButton(fileName:file.name,seen:!store.needsReview(file,in:project),
+                       saving:store.reviewingFiles[project.id]==file.id,
+                       disabled:store.snapshotBootstrapping || store.clearingSnapshots || store.reviewingProjects.contains(project.id),
+                       palette:palette,action:{store.markFileSeen(file,in:project)})
+    }
     // One shared list: the card badge opens it expanded; a normal project visit
     // shows a compact preview. Nothing is acknowledged just by navigation.
     private func changesPanel(_ p:LocalProject)->some View {
@@ -2483,6 +2548,7 @@ struct PassiveHome: View {
             LazyVStack(alignment:.leading,spacing:6){
                 ForEach(displayed){change in
                     let entry=change.entry
+                    HStack(spacing:8){
                     Button{openEntry(entry,changeEntry:change.opensReviewChanges)}label:{
                         HStack(alignment:.center,spacing:9){
                             Image(systemName:entry.kind.symbol).foregroundStyle(palette.green).frame(width:20)
@@ -2499,6 +2565,8 @@ struct PassiveHome: View {
                         }.padding(.vertical,4).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel(change.kind.rawValue+" "+entry.file.name)
                         .help(change.opensReviewChanges ? "Open this document’s changes since last review" : "Open file")
+                        fileSeenButton(entry.file,in:p)
+                    }
                 }
             }
             if changes.count>3 {
